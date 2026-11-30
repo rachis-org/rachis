@@ -14,7 +14,6 @@ import re
 import numpy as np
 import pandas as pd
 
-from rachis.core.util import find_duplicates
 import rachis.core.missing as _missing
 from .base import SUPPORTED_COLUMN_TYPES, FORMATTED_ID_HEADERS, is_id_header
 from .metadata import Metadata, MetadataColumn
@@ -178,17 +177,23 @@ class MetadataReader:
         # Basic validation to 1) fail early before processing entire file; and
         # 2) make some basic guarantees about the header for things in this
         # class that use the header as part of reading the file.
-        column_names = set(header)
-        if '' in column_names:
+        positions_by_name = {}
+        for position, name in enumerate(header, start=1):
+            positions_by_name.setdefault(name, []).append(str(position))
+        if '' in positions_by_name:
             raise MetadataFileError(
-                "Found at least one column without a name in the header. Each "
-                "column must be named.")
-        elif len(header) != len(column_names):
-            duplicates = find_duplicates(header)
+                "Found at least one column without a name at header column "
+                "positions %s. Each column must be named."
+                % ', '.join(positions_by_name['']))
+        elif len(header) != len(positions_by_name):
+            duplicates = [
+                "%r (columns %s)" % (name, ', '.join(positions))
+                for name, positions in sorted(positions_by_name.items())
+                if len(positions) > 1
+            ]
             raise MetadataFileError(
                 "Column names must be unique. The following column names are "
-                "duplicated: %s" %
-                (', '.join(repr(e) for e in sorted(duplicates))))
+                "duplicated: %s" % ', '.join(duplicates))
 
         # Skip the first element of the header because we know it is a valid ID
         # header. The other column names are validated to ensure they *aren't*
