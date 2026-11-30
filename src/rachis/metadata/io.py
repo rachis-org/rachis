@@ -181,10 +181,12 @@ class MetadataReader:
         for position, name in enumerate(header, start=1):
             positions_by_name.setdefault(name, []).append(str(position))
         if '' in positions_by_name:
+            unnamed_positions = positions_by_name['']
+            position_word = 'position' if len(unnamed_positions) == 1 else 'positions'
             raise MetadataFileError(
                 "Found at least one column without a name at header column "
-                "positions %s. Each column must be named."
-                % ', '.join(positions_by_name['']))
+                "%s %s. Each column must be named."
+                % (position_word, ', '.join(unnamed_positions)))
         elif len(header) != len(positions_by_name):
             duplicates = [
                 "%r (columns %s)" % (name, ', '.join(positions))

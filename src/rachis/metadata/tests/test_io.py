@@ -168,6 +168,20 @@ class TestLoadErrors(unittest.TestCase):
                                     'Column names must be unique.*col1.*2, 4'):
             Metadata.load(fp)
 
+    def test_multiple_invalid_header_columns(self):
+        cases = [
+            ('id\t\tcol2\t \tlast', r'column without a name.*positions 2, 4'),
+            ('id\tz\ta\tz\ta', r"'a' \(columns 3, 5\), 'z' \(columns 2, 4\)"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'metadata.tsv')
+            for header, expected in cases:
+                with self.subTest(header=header):
+                    with open(path, 'w') as handle:
+                        handle.write(header + '\n')
+                    with self.assertRaisesRegex(MetadataFileError, expected):
+                        Metadata.load(path)
+
     def test_id_conflicts_with_id_header(self):
         fp = get_data_path('invalid/id-conflicts-with-id-header.tsv')
 
