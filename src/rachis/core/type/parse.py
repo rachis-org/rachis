@@ -93,6 +93,12 @@ def _convert_literals(expr):
     if node is ast.Name and expr.id == 'inf':
         return float('inf')
 
+    if (node is ast.UnaryOp and type(expr.op) in (ast.UAdd, ast.USub)
+            and type(expr.operand) in (ast.Constant, ast.Name)):
+        value = _convert_literals(expr.operand)
+        if type(value) in (int, float):
+            return -value if type(expr.op) is ast.USub else value
+
     raise ValueError("Unknown literal: %r" % node)
 
 
