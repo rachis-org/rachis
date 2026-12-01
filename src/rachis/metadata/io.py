@@ -22,10 +22,8 @@ from .metadata import Metadata, MetadataColumn
 
 class MetadataFileError(Exception):
     _suffix = (
-        "There may be more errors present in the metadata file. To get a full "
-        "report, sample/feature metadata files can be validated with Keemei: "
-        "https://keemei.qiime2.org\n\nFind details on Rachis metadata "
-        "requirements here: "
+        "There may be more errors present in the metadata file. Find details "
+        "on rachis metadata requirements here: "
         "https://use.rachis.org/en/stable/references/metadata/")
 
     def __init__(self, message, include_suffix=True):
