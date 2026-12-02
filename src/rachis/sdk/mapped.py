@@ -33,6 +33,7 @@ import dill
 from rachis.core import transform
 from rachis.core.archive.provenance import ActionProvenanceCapture, _ts_to_date
 from rachis.core.axis import Coord
+from rachis.metadata import Metadata
 from rachis.plugin.model.base import FormatBase
 from rachis.sdk.action import (
     Frame, FramePhase, Method, checked_return_values,
@@ -265,8 +266,13 @@ def _input_index(value, pattern):
             raise ValueError('A mapped integer must be nonnegative')
         axis, = pattern.axes
         return PreparedIndex({Coord(**{axis: i}): i for i in range(value)})
+    if isinstance(value, Metadata):
+        axis, = pattern.axes
+        return PreparedIndex({Coord(**{axis: id_}): row
+                              for id_, row in value._iter_rows()})
     if not isinstance(value, Artifact):
-        raise TypeError('ForEach requires an artifact with registered axes')
+        raise TypeError('ForEach requires an artifact with registered axes, '
+                        'an integer, or Metadata')
     index = {}
     transforms = []
     with value._axis(pattern, _transform_recorder(transforms.append)) as (

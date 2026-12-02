@@ -8,6 +8,7 @@
 
 import abc
 import collections
+from copy import copy
 import itertools
 import sqlite3
 import types
@@ -802,6 +803,15 @@ class Metadata(_MetadataBase):
         merged_md = self.__class__(merged_df)
         merged_md._add_artifacts(artifacts)
         return merged_md
+
+    def _iter_rows(self):
+        """Yield one-row metadata with the original column definitions."""
+        for position, id_ in enumerate(self.ids):
+            row = copy(self)
+            row._ids = (id_,)
+            row._dataframe = self._dataframe.iloc[position:position + 1]
+            row._artifacts = self._artifacts.copy()
+            yield id_, row
 
     def filter_ids(self, ids_to_keep):
         """Filter metadata by IDs.
