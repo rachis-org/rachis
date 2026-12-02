@@ -63,7 +63,7 @@ import types
 from typing import Any, Optional, Union
 
 from rachis.core.cite import Citations, CitationRecord
-from rachis.core.axis import ForEach, validate_axis_protocol
+from rachis.core.axis import ForEach, bind_axis, validate_axis_protocol
 import rachis.sdk
 import rachis.core.type.grammar as grammar
 from rachis.core.validate import ValidationObject
@@ -583,8 +583,10 @@ class Plugin:
           A dict of example name to usage example functions which take a
           single argument (the usage driver, a.k.a. ``use``). Each function
           which will demonstrate importing this data when executed.
-        axes : dict[ForEach, type]
+        axes : dict[ForEach, axis implementation]
           Ordered coordinate patterns and their axis implementations.
+          A specialized generic axis is bound to a concrete class at
+          registration.
           An implementation accepts a ``DirectoryFormat``'s path and
           ``mode='r'``, iterates over coordinates, and returns a native view
           when indexed by a coordinate. Its ``write(chunks)`` class method
@@ -633,6 +635,7 @@ class Plugin:
             if (not isinstance(pattern, ForEach)
                     or pattern != pattern.as_unbound()):
                 raise TypeError('Axis registration requires plain axis names')
+            axis = bind_axis(axis)
             view_type, directory_format = validate_axis_protocol(axis)
             key = (semantic_type, pattern)
             if key in self.axes:

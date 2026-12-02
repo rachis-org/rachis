@@ -9,7 +9,8 @@
 from collections.abc import Generator, Iterable, Iterator, Mapping
 import dataclasses
 from inspect import getattr_static, signature
-from typing import Any, get_args, get_origin, get_type_hints
+from types import new_class
+from typing import Any, TypeVar, get_args, get_origin, get_type_hints
 
 from rachis.core.util import tuplize
 
@@ -264,6 +265,48 @@ class CoordinateJoin:
             yield coord, selected
 
 
+def bind_axis(axis):
+    """Bind type arguments to the class used by the reader and writer."""
+    origin = get_origin(axis)
+    if (not isinstance(origin, type)
+            or not getattr(origin, '__parameters__', ())):
+        return axis
+
+    names = ', '.join(getattr(arg, '__name__', repr(arg))
+                      for arg in get_args(axis))
+    return new_class(
+        f'{origin.__name__}[{names}]', (axis,),
+        exec_body=lambda ns: ns.update(__module__=origin.__module__),
+    )
+
+
+def _axis_type_arguments(axis, owner):
+    """Resolve the type arguments on the base that declares the method."""
+    if axis is owner:
+        return {}
+
+    for base in vars(axis).get('__orig_bases__', axis.__bases__):
+        origin = get_origin(base) or base
+        if not isinstance(origin, type) or owner not in origin.__mro__:
+            continue
+        arguments = dict(zip(getattr(origin, '__parameters__', ()),
+                             get_args(base)))
+        if origin is owner:
+            return arguments
+        return {
+            param: arguments.get(arg, arg)
+            for param, arg in _axis_type_arguments(origin, owner).items()
+        }
+    return {}
+
+
+def _resolve_axis_type(axis, method, annotation):
+    if not isinstance(annotation, TypeVar):
+        return annotation
+    owner = next(cls for cls in axis.__mro__ if method in vars(cls))
+    return _axis_type_arguments(axis, owner).get(annotation, annotation)
+
+
 def validate_axis_protocol(axis):
     """Check the axis protocol and return its view and directory types."""
     from rachis.plugin.model import DirectoryFormat
@@ -291,7 +334,7 @@ def validate_axis_protocol(axis):
             or get_args(iterator)[:1] != (Coord,)):
         raise TypeError(f'{axis.__name__}.__iter__ must yield Coord values')
 
-    view = reader.get('return')
+    view = _resolve_axis_type(axis, '__getitem__', reader.get('return'))
     if (reader.get(coordinate) is not Coord
             or not isinstance(view, type) or view is Any):
         raise TypeError(f'{axis.__name__}.__getitem__ must take a Coord '
@@ -299,12 +342,14 @@ def validate_axis_protocol(axis):
 
     chunk_type = writer.get(chunks)
     pair, *_ = get_args(chunk_type) or (None,)
+    pair_types = tuple(_resolve_axis_type(axis, 'write', arg)
+                       for arg in get_args(pair))
     if (get_origin(chunk_type) not in (Iterable, Iterator, Generator)
             or get_origin(pair) is not tuple
-            or get_args(pair) != (Coord, view)):
+            or pair_types != (Coord, view)):
         raise TypeError(f'{axis.__name__}.write must take an iterable of '
                         f'(Coord, {view.__name__}) pairs')
-    directory_format = writer.get('return')
+    directory_format = _resolve_axis_type(axis, 'write', writer.get('return'))
     if (not isinstance(directory_format, type)
             or not issubclass(directory_format, DirectoryFormat)):
         raise TypeError(f'{axis.__name__}.write must return a DirectoryFormat')

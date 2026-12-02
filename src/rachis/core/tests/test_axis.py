@@ -8,13 +8,16 @@
 
 from collections.abc import Iterable
 from itertools import islice
+from typing import Generic, TypeVar
 from unittest.mock import patch
 
 import pytest
 
 from rachis import Artifact, Coord, ForEach
 from rachis.core.archive import Archiver, ImportProvenanceCapture
-from rachis.core.axis import CoordinateJoin, coordinate_joins
+from rachis.core.axis import (
+    CoordinateJoin, coordinate_joins, validate_axis_protocol,
+)
 from rachis.core.testing.format import MappingDirectoryFormat, OldMappingDirFmt
 from rachis.core.testing.mapped_axis import SampleMappingAxis
 from rachis.core.testing.type import Mapping
@@ -350,3 +353,48 @@ def test_axis_registration_rejects_inconsistent_cell_annotations():
 
     with pytest.raises(TypeError, match=r'write.*\(Coord, str\)'):
         get_dummy_plugin().register_axes(Mapping, {ForEach['other']: BadAxis})
+
+
+def test_axis_registration_resolves_generic_cell_types():
+    Cell = TypeVar('Cell')
+
+    class GenericAxis(Generic[Cell]):
+        def __iter__(self) -> Iterable[Coord]:
+            return iter(())
+
+        def __getitem__(self, coord: Coord) -> Cell:
+            raise NotImplementedError
+
+        @classmethod
+        def write(
+            cls, chunks: Iterable[tuple[Coord, Cell]],
+        ) -> MappingDirectoryFormat:
+            raise NotImplementedError
+
+    class InheritedAxis(GenericAxis[Cell]):
+        pass
+
+    class StringAxis(InheritedAxis[str]):
+        pass
+
+    class IntegerAxis(GenericAxis[int]):
+        pass
+
+    assert validate_axis_protocol(StringAxis) == (str, MappingDirectoryFormat)
+    assert validate_axis_protocol(IntegerAxis) == (int, MappingDirectoryFormat)
+
+    plugin = Plugin(name='generic-axis', version='1.0.0',
+                    website='https://example.com', package=__package__)
+    plugin.register_axes(Mapping, {
+        ForEach['string']: InheritedAxis[str],
+        ForEach['integer']: GenericAxis[int],
+    })
+    for pattern, view_type in ((ForEach['string'], str),
+                               (ForEach['integer'], int)):
+        record = plugin.axes[Mapping, pattern]
+        assert issubclass(record.axis, GenericAxis)
+        assert record.view_type is view_type
+        assert record.directory_format is MappingDirectoryFormat
+
+    with pytest.raises(TypeError, match='return a view type'):
+        validate_axis_protocol(InheritedAxis)
