@@ -13,6 +13,7 @@ from rachis.core.testing.type import Foo, Bar, C1, C2
 from rachis.plugin import (Int, Float, Str, Bool, Range, Choices, TypeMap,
                            Properties, List, Set, Visualization, Metadata,
                            MetadataColumn, Categorical, Numeric)
+from rachis.sdk import parse_type
 
 
 class TestParsing(unittest.TestCase):
@@ -64,6 +65,21 @@ class TestParsing(unittest.TestCase):
         self.assert_roundtrip(Str % Choices(["A", "B"]))
         self.assert_roundtrip(Bool % Choices(True))
         self.assert_roundtrip(Bool % Choices(False))
+
+    def test_signed_range_bounds(self):
+        self.assert_roundtrip(Int % Range(-1))
+        self.assert_roundtrip(Float % Range(-1.5, 5))
+        self.assertEqual(parse_type('Int % Range(-1, +5)'), Int % Range(-1, 5))
+        self.assertEqual(parse_type('Float % Range(-inf, 0)'),
+                         Float % Range(None, 0))
+        self.assertEqual(parse_type('Float % Range(0, +inf)'),
+                         Float % Range(0, None))
+
+    def test_range_rejects_nonliteral_unary_expressions(self):
+        for literal in ('-True', '-"1"', '-(1 + 2)', '--1', '~1'):
+            with self.subTest(literal=literal):
+                with self.assertRaisesRegex(ValueError, 'Unknown literal'):
+                    parse_type(f'Int % Range({literal})')
 
     def test_collection_primitive(self):
         self.assert_roundtrip(Set[Str % Choices('A', 'B', 'C')])
