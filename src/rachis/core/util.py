@@ -19,7 +19,6 @@ import uuid as _uuid
 import yaml
 import zipfile
 import pathlib
-import shutil
 import subprocess
 import typing
 
@@ -146,23 +145,7 @@ def duration_time(relative_delta):
         return '0 %s' % attrs[-1]
 
 
-def has_checksum_native(checksum_type):
-    if checksum_type == 'md5':
-        checksum_util = 'md5sum'
-    elif checksum_type == 'sha512':
-        checksum_util = 'sha512'
-
-    return shutil.which(f'{checksum_util}') is not None
-
-
 def checksum(filepath, checksum_type):
-    if not in_test_mode() and has_checksum_native(checksum_type):
-        return checksum_native(filepath, checksum_type)
-    else:
-        return checksum_python(filepath, checksum_type)
-
-
-def checksum_python(filepath, checksum_type):
     if checksum_type == 'md5':
         hash_obj = hashlib.md5()
     elif checksum_type == 'sha512':
@@ -175,20 +158,6 @@ def checksum_python(filepath, checksum_type):
         for chunk in iter(lambda: fh.read(io.DEFAULT_BUFFER_SIZE), b""):
             hash_obj.update(chunk)
     return hash_obj.hexdigest()
-
-
-def checksum_native(filepath, checksum_type):
-    if checksum_type == 'md5':
-        cmd = ['md5sum', str(filepath)]
-    elif checksum_type == 'sha512':
-        cmd = ['sha512sum', str(filepath)]
-    # we shouldn't ever hit this branch, but just in case
-    else:
-        raise TypeError(f'Unsupported checksum type: {checksum_type!r}')
-
-    result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-    _, digest = from_checksum_format(result.stdout)
-    return digest
 
 
 def checksum_zip(zf: zipfile.ZipFile, filepath: str,
@@ -212,11 +181,6 @@ def checksum_zip(zf: zipfile.ZipFile, filepath: str,
 
 
 def checksum_directory(directory, checksum_type):
-    if not in_test_mode() and has_checksum_native(checksum_type):
-        checksum = checksum_native
-    else:
-        checksum = checksum_python
-
     directory = str(directory)
     sums = collections.OrderedDict()
     for root, dirs, files in os.walk(directory, topdown=True):

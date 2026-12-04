@@ -7,7 +7,6 @@
 # ----------------------------------------------------------------------------
 
 import hashlib
-import shutil
 import unittest
 import tempfile
 import pathlib
@@ -225,23 +224,12 @@ class ChecksumDirectoryMixin:
             collections.OrderedDict([(str(rel), expected)])
         )
 
-    def test_single_file_checksum_python(self):
+    def test_single_file_checksum(self):
         with tempfile.TemporaryDirectory() as td:
             fp = pathlib.Path(td) / 'test.txt'
             fp.write_text('contents\n')
             expected = self.hashfunc(fp.read_bytes()).hexdigest()
-            obs = util.checksum_python(fp, self.checksum_type)
-            self.assertEqual(expected, obs)
-
-    def test_single_file_checksum_native(self):
-        tool = f'{self.checksum_type}sum'
-        if shutil.which(tool) is None:
-            self.skipTest(f"'{tool}' executable is required")
-        with tempfile.TemporaryDirectory() as td:
-            fp = pathlib.Path(td) / 'test.txt'
-            fp.write_text('contents\n')
-            expected = self.hashfunc(fp.read_bytes()).hexdigest()
-            obs = util.checksum_native(fp, self.checksum_type)
+            obs = util.checksum(fp, self.checksum_type)
             self.assertEqual(expected, obs)
 
     def test_single_file_nested(self):

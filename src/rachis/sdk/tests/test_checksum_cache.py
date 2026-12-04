@@ -16,7 +16,7 @@ from rachis import Artifact
 from rachis.sdk.result import ChecksumCache
 from rachis.core.testing.type import IntSequence1, Mapping
 from rachis.core.testing.util import get_dummy_plugin
-from rachis.core.util import checksum_native, checksum_python
+from rachis.core.util import checksum
 from rachis.core.archive.format.util import artifact_version
 from rachis.core.archive.provenance_lib.tests.testing_utilities import (
     write_zip_file
@@ -37,35 +37,26 @@ class TestChecksumCache(unittest.TestCase):
         ChecksumCache().cache = {}
 
     @unittest.mock.patch(
-        'rachis.core.util.checksum_python', wraps=checksum_python
+        'rachis.core.archive.format.v5.checksum', wraps=checksum
     )
-    @unittest.mock.patch(
-        'rachis.core.util.checksum_native', wraps=checksum_native
-    )
-    def test_checksum_cache_fewer_checksum_calls(
-        self, native_mock, python_mock
-    ):
+    def test_checksum_cache_fewer_checksum_calls(self, checksum_mock):
         '''
         Tests that the checksum cache causes the intensive checksum function
         to run fewer times by counting the number of calls to the checksum
         function once when the cache is enabled and once when it is disabled,
         and comparing.
         '''
-        def get_call_count():
-            return native_mock.call_count + python_mock.call_count
-
         int_seq = Artifact.import_data(IntSequence1, [1, 2, 3, 4])
 
         # without cache
         with self.checksum_cache_disabled:
             left, right = self.plugin.actions['split_ints'](int_seq)
-            calls_without_cache = get_call_count()
+            calls_without_cache = checksum_mock.call_count
 
         # with cache
-        native_mock.reset_mock()
-        python_mock.reset_mock()
+        checksum_mock.reset_mock()
         left, right = self.plugin.actions['split_ints'](int_seq)
-        calls_with_cache = get_call_count()
+        calls_with_cache = checksum_mock.call_count
 
         self.assertGreater(calls_without_cache, calls_with_cache)
 
