@@ -129,14 +129,14 @@ class TestLoadErrors(unittest.TestCase):
         fp = get_data_path('invalid/empty-column-name.tsv')
 
         with self.assertRaisesRegex(MetadataFileError,
-                                    'column without a name'):
+                                    'column without a name.*position.*3'):
             Metadata.load(fp)
 
     def test_whitespace_only_column_name(self):
         fp = get_data_path('invalid/whitespace-only-column-name.tsv')
 
         with self.assertRaisesRegex(MetadataFileError,
-                                    'column without a name'):
+                                    'column without a name.*position.*3'):
             Metadata.load(fp)
 
     def test_duplicate_ids(self):
@@ -157,7 +157,7 @@ class TestLoadErrors(unittest.TestCase):
         fp = get_data_path('invalid/duplicate-column-names.tsv')
 
         with self.assertRaisesRegex(MetadataFileError,
-                                    'Column names must be unique.*col1'):
+                                    'Column names must be unique.*col1.*2, 4'):
             Metadata.load(fp)
 
     def test_duplicate_column_names_with_whitespace(self):
@@ -165,8 +165,22 @@ class TestLoadErrors(unittest.TestCase):
             'invalid/duplicate-column-names-with-whitespace.tsv')
 
         with self.assertRaisesRegex(MetadataFileError,
-                                    'Column names must be unique.*col1'):
+                                    'Column names must be unique.*col1.*2, 4'):
             Metadata.load(fp)
+
+    def test_multiple_invalid_header_columns(self):
+        cases = [
+            ('id\t\tcol2\t \tlast', r'column without a name.*positions 2, 4'),
+            ('id\tz\ta\tz\ta', r"'a' \(columns 3, 5\), 'z' \(columns 2, 4\)"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'metadata.tsv')
+            for header, expected in cases:
+                with self.subTest(header=header):
+                    with open(path, 'w') as handle:
+                        handle.write(header + '\n')
+                    with self.assertRaisesRegex(MetadataFileError, expected):
+                        Metadata.load(path)
 
     def test_id_conflicts_with_id_header(self):
         fp = get_data_path('invalid/id-conflicts-with-id-header.tsv')
