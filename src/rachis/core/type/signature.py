@@ -144,7 +144,7 @@ class PipelineSignature:
                                   output_descriptions)
 
         self._assert_valid_inputs(inputs)
-        self._assert_valid_parameters(parameters)
+        self._assert_valid_parameters(parameters, callable)
         self._assert_valid_outputs(outputs)
         self._assert_valid_views(inputs, parameters, outputs)
         self.inputs = inputs
@@ -385,7 +385,7 @@ class PipelineSignature:
                                     " with an input type: %r"
                                     % spec.qiime_type)
 
-    def _assert_valid_parameters(self, parameters):
+    def _assert_valid_parameters(self, parameters, callable):
         for param_name, spec in parameters.items():
             if not is_primitive_type(spec.qiime_type):
                 raise TypeError(
@@ -400,9 +400,11 @@ class PipelineSignature:
             if (spec.has_default() and
                     spec.default is not None and
                     spec.default not in spec.qiime_type):
-                raise TypeError("Default value for parameter %r is not of "
-                                "semantic QIIME type %r or `None`."
-                                % (param_name, spec.qiime_type))
+                action_name = getattr(callable, '__qualname__',
+                                      type(callable).__qualname__)
+                raise TypeError("Default value for parameter %r of %r is not "
+                                "of QIIME type %r or `None`."
+                                % (param_name, action_name, spec.qiime_type))
 
             for var_selector in meta.select_variables(spec.qiime_type):
                 var = var_selector(spec.qiime_type)

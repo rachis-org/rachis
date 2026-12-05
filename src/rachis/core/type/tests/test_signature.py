@@ -447,3 +447,25 @@ def test_solve_coordinates_checks_required_coverage_before_yielding(terms):
 
     with pytest.raises(ValueError, match="Required inputs.*roster.*s2"):
         next(signature.solve_coordinates(indexes))
+
+
+def test_signature_reports_callable_for_invalid_parameter_default():
+    def score(value: int = 'wrong') -> str:
+        raise AssertionError('Signature validation cannot call the method')
+
+    with pytest.raises(TypeError, match="Default value for parameter 'value'.*score"):
+        MethodSignature(
+            score, inputs={}, parameters={'value': Int},
+            outputs={'result': AssignmentScores},
+        )
+
+
+def test_signature_accepts_valid_parameter_default():
+    def score(value: int = 2) -> str:
+        raise AssertionError('Signature validation cannot call the method')
+
+    signature = MethodSignature(
+        score, inputs={}, parameters={'value': Int},
+        outputs={'result': AssignmentScores},
+    )
+    assert signature.parameters['value'].default == 2
