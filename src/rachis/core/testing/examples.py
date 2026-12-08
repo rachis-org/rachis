@@ -9,6 +9,7 @@
 import pandas as pd
 
 from rachis import Artifact, Metadata, ResultCollection
+from rachis.plugin.testing import usage_test
 
 from .type import IntSequence1, IntSequence2, Mapping, SingleInt
 
@@ -54,6 +55,7 @@ def single_int2_factory():
     return Artifact.import_data(SingleInt, 11)
 
 
+@usage_test
 def concatenate_ints_simple(use):
     ints_a = use.init_artifact('ints_a', ints1_factory)
     ints_b = use.init_artifact('ints_b', ints2_factory)
