@@ -11,6 +11,9 @@ import unittest
 import shutil
 import pathlib
 import itertools
+import functools
+import inspect
+from types import SimpleNamespace
 
 import rachis
 
@@ -302,3 +305,58 @@ def assert_no_nans_in_tables(fh):
     for df in tables:
         assert not df.isnull().values.any()
     fh.seek(0)
+
+
+def _assert_is_registered_to_plugin(use_func):
+    """Assert that a loaded plugin registered this usage example function."""
+    for plugin in rachis.sdk.PluginManager().plugins.values():
+        registrations = itertools.chain(plugin.actions.values(),
+                                        plugin.types.values())
+        for registration in registrations:
+            if any(example is use_func
+                   for example in registration.examples.values()):
+                return
+
+    raise AssertionError(
+        f"Usage example {use_func.__qualname__!r} is not registered with "
+        "any Rachis plugin. Register it in the examples for an action or "
+        "artifact class."
+    )
+
+
+def usage_test(use_func):
+    """Attach pytest assertions to a registered usage example.
+
+    Decorate a test with ``@example.create_assertions`` to receive the
+    example's named values as attributes of its ``results`` parameter.
+    The test must accept ``results`` as a keyword argument. Pytest can supply
+    fixtures to standalone tests. Each test runs the example once.
+    Use one test per example and group independent checks with subtests.
+    """
+    def create_assertions(assert_func):
+        sig = inspect.signature(assert_func)
+        if "results" not in sig.parameters:
+            raise TypeError(
+                f"{assert_func.__qualname__} must declare a results parameter."
+            )
+
+        @functools.wraps(assert_func)
+        def test_assert_func(*args, **kwargs):
+            _assert_is_registered_to_plugin(use_func)
+            driver = usage.ExecutionUsage()
+            use_func(driver)
+            results = SimpleNamespace(**{
+                name: variable.execute()
+                for name, variable in driver.render().items()
+            })
+            return assert_func(*args, results=results, **kwargs)
+
+        test_assert_func.__signature__ = sig.replace(
+            parameters=[parameter for name, parameter in sig.parameters.items()
+                        if name != "results"]
+        )
+
+        return test_assert_func
+
+    use_func.create_assertions = create_assertions
+    return use_func
