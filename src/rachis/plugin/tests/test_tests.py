@@ -39,12 +39,12 @@ class TestTesting(TestPluginBase):
     def test_examples(self):
         self.execute_examples()
 
-    @concatenate_ints_simple.set_assertions
+    @concatenate_ints_simple.create_assertions
     def test_usage_test_method(self, results):
         self.assertEqual(str(results.ints_d.type), 'IntSequence1')
 
 
-@concatenate_ints_simple.set_assertions
+@concatenate_ints_simple.create_assertions
 def test_usage_test_runs_action(tmp_path, results):
     assert results.ints_d.view(list) == [0, 1, 2, 3, 4, 5, 6, 7, 8, 4, 2]
     assert tmp_path.is_dir()
@@ -55,7 +55,7 @@ def test_usage_test_rejects_unregistered_example_with_same_name():
     def concatenate_ints_simple(use):
         pytest.fail('An unregistered example must not execute')
 
-    @concatenate_ints_simple.set_assertions
+    @concatenate_ints_simple.create_assertions
     def assert_example(results):
         pytest.fail('Assertions require a registered example')
 

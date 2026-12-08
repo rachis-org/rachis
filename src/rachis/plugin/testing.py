@@ -327,13 +327,13 @@ def _assert_is_registered_to_plugin(use_func):
 def usage_test(use_func):
     """Attach pytest assertions to a registered usage example.
 
-    Decorate a test with ``@example.set_assertions`` to receive the example's
-    named values as attributes of its ``results`` parameter. The test must
-    accept ``results`` as a keyword argument. Pytest can supply fixtures to
-    standalone tests. Each test runs the example once. Use one test per
-    example and group independent checks with subtests.
+    Decorate a test with ``@example.create_assertions`` to receive the
+    example's named values as attributes of its ``results`` parameter.
+    The test must accept ``results`` as a keyword argument. Pytest can supply
+    fixtures to standalone tests. Each test runs the example once.
+    Use one test per example and group independent checks with subtests.
     """
-    def set_assertions(assert_func):
+    def create_assertions(assert_func):
         sig = inspect.signature(assert_func)
         if "results" not in sig.parameters:
             raise TypeError(
@@ -358,5 +358,5 @@ def usage_test(use_func):
 
         return test_assert_func
 
-    use_func.set_assertions = set_assertions
+    use_func.create_assertions = create_assertions
     return use_func
