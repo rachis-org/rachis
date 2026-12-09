@@ -435,8 +435,8 @@ class Cache:
     **Pools:** The pools directory contains all named (keyed) pools in the
     cache. Each pool contains symlinks to all of the data it contains.
 
-    **Mapped:** The mapped directory stores output UUID reservations and
-    invocation receipts for named pools.
+    **Mapped:** When needed, the mapped directory stores output UUID
+    reservations and cell checkpoints alongside the corresponding named pool.
 
     **Processes:** The processes directory contains process pools of the format
     <process-id>-<process-create-time>@<user> for each process that has used

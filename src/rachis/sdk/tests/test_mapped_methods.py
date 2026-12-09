@@ -8,6 +8,8 @@
 
 from contextlib import contextmanager, nullcontext
 from concurrent.futures import Future
+import csv
+import json
 from datetime import datetime, timedelta, timezone
 from functools import partial
 import os
@@ -25,6 +27,7 @@ from parsl.serialize import (
 import pandas as pd
 import pytest
 import dill
+import yaml
 
 from rachis import Artifact, Coord, ForEach, Metadata
 from rachis.core.archive import Archiver, ImportProvenanceCapture
@@ -44,7 +47,7 @@ from rachis.sdk.futures import after_all, as_future
 from rachis.sdk.mapped import ProxyCell, coordinate_index
 from rachis.sdk.parallel_config import ParallelConfig
 from rachis.sdk.proxy import ProxyArtifact
-from rachis.sdk.recycle import InvocationLease
+from rachis.sdk.recycle import InvocationLease, _invocation
 
 
 class SerializingExecutor(ThreadPoolExecutor):
@@ -70,6 +73,16 @@ class ObservedParallelContext(ParallelContext):
         with (patch.object(cls, 'inner_apply_wrappers', (wrapper,)),
               ParallelConfig(config), cls() as ctx):
             yield ctx
+
+
+def _coordinate_records(artifact, *axes):
+    records = (artifact._archiver.provenance_dir / 'action'
+               / 'cell-coordinates.tsv')
+    with records.open() as stream:
+        return [
+            tuple(row[column] for column in (*axes, 'attempt', 'outcome'))
+            for row in csv.DictReader(stream, delimiter='\t')
+        ]
 
 
 @pytest.mark.parametrize('capture_type', [CaptureHolder, CaptureHolder[int]])
@@ -473,6 +486,7 @@ def test_deferred_cells_gather_locally_and_keep_their_workspace():
                 staged, = pending[0][0].staging_paths.values()
                 directory = staged.parent
                 assert directory.is_relative_to(ctx.cache.get_tmp_path())
+                assert directory.parent.parent.name == 'attempts'
                 assert directory.is_dir()
             finally:
                 for cell, future in reversed(pending):
@@ -483,11 +497,13 @@ def test_deferred_cells_gather_locally_and_keep_their_workspace():
                         future.set_result(outcome.result())
         completed = completion.result(timeout=5)
         assert completed.output.view(dict) == {'s1': '5', 's2': '6'}
+        assert directory.parents[2].name == str(completed.output.uuid)
         assert directory.is_dir()
     assert not directory.exists()
 
 
-def test_serialized_cells_resume_at_evaluation():
+@pytest.mark.parametrize('recycle', [False, True])
+def test_serialized_cells_resume_at_evaluation(tmp_path, recycle):
     def run_cell(cell):
         worker = dill.loads(dill.dumps(cell))
         return dill.loads(dill.dumps(worker()))
@@ -503,8 +519,11 @@ def test_serialized_cells_resume_at_evaluation():
     data = Artifact._from_archiver(Archiver.from_data(
         Mapping, OldMappingDirFmt, data_initializer=old.path._move_or_copy,
         provenance_capture=ImportProvenanceCapture()))
-    call = method._outer_bind(lambda: SerializingContext(method))
-    assert call(data, 1).output.view(dict) == {'s1': '5', 's2': '6'}
+    cache = Cache(tmp_path / 'cache')
+    pool = cache.create_pool('recycle') if recycle else nullcontext()
+    with pool:
+        call = method._outer_bind(lambda: SerializingContext(method))
+        assert call(data, 1).output.view(dict) == {'s1': '5', 's2': '6'}
 
 
 @pytest.mark.parametrize('named_pool', [False, True])
@@ -663,7 +682,8 @@ def test_parsl_streams_cells_through_the_dag(through_pipeline):
 
 
 @pytest.mark.parametrize('through_alias', [False, True])
-def test_mapped_reserves_uuids_with_pending_inputs(tmp_path, through_alias):
+def test_mapped_recycle_reuses_cells_with_pending_inputs(tmp_path,
+                                                       through_alias):
     cache = Cache(tmp_path / 'cache')
     data = Artifact.import_data(Mapping, {'s1': '4', 's2': '-5', 's3': '6'})
     plugin = get_dummy_plugin()
@@ -674,10 +694,11 @@ def test_mapped_reserves_uuids_with_pending_inputs(tmp_path, through_alias):
     produced = []
     consumed = []
     release = Event()
+    fail = True
 
     def select(data):
         produced.append(data)
-        if data == '6':
+        if data == '6' and fail:
             assert release.wait(timeout=10)
             raise ValueError('retry s3')
         return filter_cell(data)
@@ -728,6 +749,155 @@ def test_mapped_reserves_uuids_with_pending_inputs(tmp_path, through_alias):
 
         assert sorted(produced) == ['-5', '4', '6']
         assert sorted(consumed) == ['-5', '4']
+        cache.garbage_collection()
+        produced.clear()
+        consumed.clear()
+        fail = False
+
+        with (cache.create_pool('recycle', reuse=True),
+              ParallelContext() as ctx):
+            source, output = bind(ctx)
+            assert (source.uuid, output.uuid) == uuids
+            incremented = output.result()
+            assert incremented.view(dict) == {
+                's1': '5', 's2': '-4', 's3': '7',
+            }
+            select = ctx.get_action('dummy_plugin', 'filter_samples')
+            selected = select(data)
+            retained = selected.retained.result()
+            assert retained.view(dict) == {
+                's1': '4', 's3': '6',
+            }
+            assert _coordinate_records(retained, 'sample') == [
+                ('s1', '1', 'completed'),
+                ('s2', '1', 'filtered'),
+                ('s3', '2', 'completed'),
+            ]
+            assert _coordinate_records(
+                selected.all_samples.result(), 'sample',
+            ) == [
+                ('s1', '1', 'completed'),
+                ('s2', '1', 'completed'),
+                ('s3', '2', 'completed'),
+            ]
+            # The failed dependency stopped the first downstream s3 from
+            # evaluating its cell, so its successful evaluation is attempt 1.
+            assert _coordinate_records(incremented, 'sample') == [
+                ('s1', '1', 'completed'),
+                ('s2', '1', 'completed'),
+                ('s3', '1', 'completed'),
+            ]
+
+        assert produced == ['6']
+        assert consumed == ['6']
+        cache.remove('recycle')
+        assert not (cache.path / 'mapped' / 'recycle').exists()
+
+
+def test_recycle_starts_a_new_journal_for_an_unrecorded_execution(tmp_path):
+    cache = Cache(tmp_path / 'cache')
+    data = Artifact.import_data(Mapping, {'s1': '4'})
+    action = get_dummy_plugin().methods['increment_samples']
+    arguments = {'data': data, 'amount': 1}
+    pool = cache.create_pool('recycle')
+    directory, identity = pool._invocation_directory(
+        action.type, _invocation(action, arguments),
+        action.signature.solve_output(**arguments))
+    directory.mkdir(parents=True)
+    pool._write_invocation(directory / 'invocation.yaml', {
+        'invocation': identity, 'uuids': {'output': str(data.uuid)},
+    })
+    old_journal = directory / 'cell-commits.jsonl'
+    old_journal.write_text(json.dumps({'cells': []}) + '\n')
+
+    with pool:
+        call = Context().get_action('dummy_plugin', 'increment_samples')
+        result = call(data, 1)
+        assert call(data, 1).output.uuid == result.output.uuid
+
+    assert result.output.view(dict) == {'s1': '5'}
+    assert old_journal.read_text() == json.dumps({'cells': []}) + '\n'
+    execution = load_action_yaml(result.output._archiver.path)['execution']
+    journal = directory / f"cell-commits.{execution['uuid']}.jsonl"
+    assert json.loads(journal.read_text())['cells'][0]['attempt'] == 1
+
+
+def test_recycle_commits_numbered_payloads(tmp_path):
+    cache = Cache(tmp_path / 'cache')
+    data = Artifact.import_data(
+        Mapping, {f's{i:02}': str(i) for i in range(12)})
+    method = get_dummy_plugin().methods['increment_samples']
+    original = method._callable
+    attempted = []
+    fail = True
+
+    def increment(data, amount):
+        attempted.append(data)
+        if fail and data == '11':
+            raise ValueError('retry the final cell')
+        return original(data, amount)
+
+    def batches(ctx, cells):
+        coordinates = list(cells)
+        yield coordinates[:10]
+        yield coordinates[10:]
+
+    config = Config(
+        executors=[ThreadPoolExecutor(label='default', max_threads=2)],
+        run_dir=str(tmp_path / 'parsl'),
+    )
+    with (patch.object(method, '_callable', increment),
+          patch.object(ParallelContext, '_batches', batches)):
+        with (cache.create_pool('recycle'), ParallelConfig(config),
+              pytest.raises(RuntimeError, match='retry the final cell'),
+              ParallelContext() as ctx):
+            ctx.get_action('dummy_plugin', method.id)(data, 1).output.result()
+
+        manifest, = (cache.path / 'mapped').rglob('invocation.yaml')
+        info = yaml.safe_load(manifest.read_text())
+        assert info['slots'][-1]['coordinate'] == [['sample', 's11']]
+        output_uuid = info['uuids']['output']
+        output = manifest.parent / output_uuid
+        attempt, = (output / 'attempts').iterdir()
+        blobs = attempt / 'cells'
+        expected = {f'{i:02}.blob' for i in range(1, 12)}
+        assert {p.name for p in blobs.iterdir()} == expected
+        journal = manifest.with_name('cell-commits.jsonl')
+        records = [json.loads(line)
+                   for line in journal.read_text().splitlines()]
+        assert {entry['attempt_id'] for entry in records} == {attempt.name}
+        assert sum(len(entry['cells']) for entry in records) == 11
+        assert [failed for batch in records for failed in batch['failed']
+                ] == [[12, 1]]
+
+        # A late payload and an incomplete journal entry carry no commit.
+        (blobs / '12.blob').write_bytes(b'uncommitted')
+        with journal.open('ab') as stream:
+            stream.write(b'{"cells":')
+        attempted.clear()
+        fail = False
+        with cache.create_pool('recycle', reuse=True):
+            result = Context().get_action('dummy_plugin', method.id)(data, 1)
+
+        assert attempted == ['11']
+        assert str(result.output.uuid) == output_uuid
+        assert result.output.view(dict)['s11'] == '12'
+        assert _coordinate_records(result.output, 'sample')[-1] == (
+            's11', '2', 'completed')
+        updated = journal.read_text().splitlines()
+        assert updated[:len(records)] == [
+            json.dumps(record, separators=(',', ':')) for record in records]
+        assert len(updated) == len(records) + 1
+        retry = json.loads(updated[-1])
+        assert retry['attempt_id'] != attempt.name
+        retry_blobs = output / 'attempts' / retry['attempt_id'] / 'cells'
+        assert {p.name for p in retry_blobs.iterdir()} == {'12.blob'}
+        assert {p.name for p in blobs.iterdir()} == expected | {'12.blob'}
+        assert (blobs / '12.blob').read_bytes() == b'uncommitted'
+        payload = retry_blobs / '12.blob'
+        committed = payload.read_bytes()
+        (blobs / '12.blob').write_bytes(b'late overwrite in the old attempt')
+        assert payload.read_bytes() == committed
 
 
 def test_mapped_reservation_is_visible_to_the_next_pipeline_call(tmp_path):
@@ -1009,6 +1179,135 @@ def test_two_mapped_producers_supply_a_cell_before_either_artifact(tmp_path):
             release_other_cells.set()
 
     assert output.view(dict) == {'s1': '17', 's2': '28'}
+
+
+def test_mapped_recycle_across_a_prefix(tmp_path):
+    cache = Cache(tmp_path / 'cache')
+    data = Artifact.import_data(AssignmentScores, {
+        's1/a1': '4', 's1/a2': '-1', 's2/a1': '5', 's2/a2': '6',
+        's3/a1': '-7',
+    })
+    plugin = get_dummy_plugin()
+    filter_scores = plugin.methods['filter_scores']
+    sum_scores = plugin.methods['sum_scores']
+    filter_cell = filter_scores._callable
+    sum_cell = sum_scores._callable
+    filtered_values = []
+    summed_values = []
+    fail = True
+
+    def filter_once_failing(data):
+        filtered_values.append(data)
+        if fail and data == '6':
+            raise ValueError('retry assignment')
+        return filter_cell(data)
+
+    def observe_sum(data):
+        summed_values.append(data)
+        return sum_cell(data)
+
+    def bind(ctx):
+        filter_scores = ctx.get_action('dummy_plugin', 'filter_scores')
+        sum_scores = ctx.get_action('dummy_plugin', 'sum_scores')
+        filtered = filter_scores(data).retained
+        return filtered, sum_scores(filtered).totals
+
+    config = Config(
+        executors=[ThreadPoolExecutor(label='default', max_threads=3)],
+        run_dir=str(tmp_path / 'parsl'),
+    )
+    with (patch.object(filter_scores, '_callable', filter_once_failing),
+          patch.object(sum_scores, '_callable', observe_sum),
+          ParallelConfig(config)):
+        with (cache.create_pool('recycle'),
+              pytest.raises(RuntimeError, match='retry assignment'),
+              ParallelContext() as ctx):
+            filtered, totals = bind(ctx)
+            _, cells, _ = totals._coordinate_index.result(timeout=5)
+            uuids = filtered._reserved_uuid, totals._reserved_uuid
+            assert all(uuids)
+            assert set(cells) == {Coord(sample='s1'), Coord(sample='s2')}
+            cell = cells[Coord(sample='s1')].future.result(timeout=5)
+            with cell.open() as value:
+                assert value == '4'
+
+        assert sorted(filtered_values) == ['-1', '-7', '4', '5', '6']
+        assert summed_values == [{'a1': '4'}]
+        cache.garbage_collection()
+        filtered_values.clear()
+        summed_values.clear()
+        fail = False
+
+        with (cache.create_pool('recycle', reuse=True),
+              ParallelContext() as ctx):
+            filtered, totals = bind(ctx)
+            assert (filtered.uuid, totals.uuid) == uuids
+            assert totals.view(dict) == {'s1': '4', 's2': '11'}
+            assert set(_coordinate_records(
+                filtered.result(), 'student', 'assignment',
+            )) == {
+                ('s1', 'a1', '1', 'completed'),
+                ('s1', 'a2', '1', 'filtered'),
+                ('s2', 'a1', '1', 'completed'),
+                ('s2', 'a2', '2', 'completed'),
+                ('s3', 'a1', '1', 'filtered'),
+            }
+            assert _coordinate_records(totals.result(), 'sample') == [
+                ('s1', '1', 'completed'),
+                ('s2', '1', 'completed'),
+            ]
+
+        assert filtered_values == ['6']
+        assert summed_values == [{'a1': '5', 'a2': '6'}]
+
+
+@pytest.mark.parametrize('filtered', [False, True])
+def test_recycle_resolves_join_again_after_failed_coordinate(tmp_path,
+                                                             filtered):
+    cache = Cache(tmp_path / 'cache')
+    value = '-5' if filtered else '6'
+    data = Artifact.import_data(Mapping, {'s1': '4', 's2': value})
+    plugin = get_dummy_plugin()
+    select = plugin.methods['filter_samples']
+    increment = plugin.methods['increment_samples']
+    filter_cell, increment_cell = select._callable, increment._callable
+    consumed = []
+    fail = True
+
+    def select_once_failing(data):
+        if fail and data == value:
+            raise ValueError('transient failure')
+        return filter_cell(data)
+
+    def observe_increment(data, amount):
+        consumed.append(data)
+        return increment_cell(data, amount)
+
+    def run():
+        with ParallelContext() as ctx:
+            source = ctx.get_action('dummy_plugin', 'filter_samples')(data)
+            call = ctx.get_action('dummy_plugin', 'increment_samples')
+            return call(source.retained, 1).output.view(dict)
+
+    config = Config(
+        executors=[ThreadPoolExecutor(label='default', max_threads=2)],
+        run_dir=str(tmp_path / 'parsl'),
+    )
+    with (patch.object(select, '_callable', select_once_failing),
+          patch.object(increment, '_callable', observe_increment),
+          ParallelConfig(config)):
+        with cache.create_pool('recycle'), pytest.raises(
+            RuntimeError, match='transient failure',
+        ):
+            run()
+        assert consumed == ['4']
+
+        fail = False
+        with cache.create_pool('recycle', reuse=True):
+            expected = {'s1': '5'} if filtered else {'s1': '5', 's2': '7'}
+            assert run() == expected
+
+    assert consumed == (['4'] if filtered else ['4', '6'])
 
 
 def test_pending_optional_broadcast_streams_before_producer_finishes():
