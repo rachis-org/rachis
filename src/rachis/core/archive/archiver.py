@@ -446,8 +446,10 @@ class Archiver:
         return ref
 
     @classmethod
-    def from_data(cls, type, format, data_initializer, provenance_capture):
-        uuid = _uuid.uuid4()
+    def from_data(cls, type, format, data_initializer, provenance_capture, *,
+                  uuid=None, before_publish=None):
+        if uuid is None:
+            uuid = _uuid.uuid4()
         path, cache = cls._make_temp_path(uuid)
 
         try:
@@ -458,7 +460,8 @@ class Archiver:
             Format.write(rec, type, format, data_initializer,
                          provenance_capture)
 
-            process_alias, data_path = cache._rename_to_data(uuid, path)
+            process_alias, data_path = cache._rename_to_data(
+                uuid, path, before_publish=before_publish)
             rec = ArchiveRecord(data_path, data_path / _Archive.VERSION_FILE,
                                 uuid, cls.CURRENT_FORMAT_VERSION,
                                 rachis.__version__)

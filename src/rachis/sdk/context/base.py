@@ -22,15 +22,7 @@ class Context(IContext):
     execution_metadata = MappingProxyType({'type': 'synchronous'})
 
     def __init__(self, action_obj=None, parent=None):
-        if parent is not None:
-            self.cache = parent.cache
-        else:
-            self.cache = get_cache()
-            # Only ever do this on the root context. We only want to index the
-            # pool once before we start adding our own stuff to it.
-            with self.cache.lock:
-                if self.cache.named_pool is not None:
-                    self.cache.named_pool.create_index()
+        self.cache = parent.cache if parent is not None else get_cache()
 
         if action_obj is None and parent is not None:
             raise ValueError('Only parentless contexts can be instantiated '

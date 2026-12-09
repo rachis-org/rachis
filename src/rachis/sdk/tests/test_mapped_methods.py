@@ -10,6 +10,7 @@ from contextlib import contextmanager, nullcontext
 from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from functools import partial
+import os
 from tempfile import TemporaryDirectory
 from threading import Event, current_thread
 from typing import Annotated
@@ -27,6 +28,7 @@ import dill
 
 from rachis import Artifact, Coord, ForEach, Metadata
 from rachis.core.archive import Archiver, ImportProvenanceCapture
+from rachis.core.cache import Cache
 from rachis.core.testing.format import OldMappingDirFmt
 from rachis.core.testing.type import AssignmentScores, Mapping
 from rachis.core.testing.util import get_dummy_plugin
@@ -42,6 +44,7 @@ from rachis.sdk.futures import after_all, as_future
 from rachis.sdk.mapped import ProxyCell, coordinate_index
 from rachis.sdk.parallel_config import ParallelConfig
 from rachis.sdk.proxy import ProxyArtifact
+from rachis.sdk.recycle import InvocationLease
 
 
 class SerializingExecutor(ThreadPoolExecutor):
@@ -651,6 +654,269 @@ def test_parsl_streams_cells_through_the_dag(through_pipeline):
     assert invocations == [
         'filter_samples', 'increment_samples', 'increment_samples']
     assert result.view(dict) == {'s1': '7', 's2': '-2', 's3': '11'}
+
+
+@pytest.mark.parametrize('through_alias', [False, True])
+def test_mapped_reserves_uuids_with_pending_inputs(tmp_path, through_alias):
+    cache = Cache(tmp_path / 'cache')
+    data = Artifact.import_data(Mapping, {'s1': '4', 's2': '-5', 's3': '6'})
+    plugin = get_dummy_plugin()
+    filter_samples = plugin.methods['filter_samples']
+    increment_samples = plugin.methods['increment_samples']
+    filter_cell = filter_samples._callable
+    increment_cell = increment_samples._callable
+    produced = []
+    consumed = []
+    release = Event()
+
+    def select(data):
+        produced.append(data)
+        if data == '6':
+            assert release.wait(timeout=10)
+            raise ValueError('retry s3')
+        return filter_cell(data)
+
+    def increment(data, amount):
+        consumed.append(data)
+        return increment_cell(data, amount)
+
+    def relay_samples(ctx, data):
+        select = ctx.get_action('dummy_plugin', 'filter_samples')
+        return select(data).all_samples
+
+    def bind(ctx):
+        if through_alias:
+            relay = ctx.get_action('dummy_plugin', 'relay_samples')
+            source = relay(data).output
+        else:
+            select = ctx.get_action('dummy_plugin', 'filter_samples')
+            source = select(data).all_samples
+        increment = ctx.get_action('dummy_plugin', 'increment_samples')
+        return source, increment(source, 1).output
+
+    config = Config(
+        executors=[ThreadPoolExecutor(label='default', max_threads=4)],
+        run_dir=str(tmp_path / 'parsl'),
+    )
+    with (patch.dict(plugin.pipelines),
+          patch.object(filter_samples, '_callable', select),
+          patch.object(increment_samples, '_callable', increment),
+          ParallelConfig(config)):
+        plugin.pipelines.register_function(
+            relay_samples, inputs={'data': Mapping}, parameters={},
+            outputs={'output': Mapping}, name='Relay samples', description='',
+        )
+        with cache.create_pool('recycle'):
+            with (pytest.raises(RuntimeError, match='retry s3'),
+                  ParallelContext() as ctx):
+                source, output = bind(ctx)
+                try:
+                    _, cells, _ = output._coordinate_index.result(timeout=5)
+                    uuids = source._reserved_uuid, output._reserved_uuid
+                    assert all(uuids)
+                    for sample in ('s1', 's2'):
+                        cells[Coord(sample=sample)].future.result(timeout=5)
+                    assert not source._future_.done()
+                finally:
+                    release.set()
+
+        assert sorted(produced) == ['-5', '4', '6']
+        assert sorted(consumed) == ['-5', '4']
+
+
+@pytest.mark.parametrize('mapped', [False, True])
+def test_duplicate_invocations_fail_before_dispatch(tmp_path, mapped):
+    cache = Cache(tmp_path / 'cache')
+    if mapped:
+        data = Artifact.import_data(Mapping, {'s1': '1'})
+        other = Artifact.import_data(Mapping, {'s1': '5'})
+        method = get_dummy_plugin().methods['increment_samples']
+        params = (1,)
+    else:
+        data = Artifact.import_data('IntSequence1', [1, 2, 3, 4])
+        other = Artifact.import_data('IntSequence1', [5, 6, 7, 8])
+        method = get_dummy_plugin().methods['split_ints']
+        params = ()
+    original = method._callable
+    started, release = Event(), Event()
+    calls = []
+
+    def record_invocation(**kwargs):
+        first = int(kwargs['data'] if mapped else kwargs['ints'][0])
+        calls.append(first)
+        if first == 1:
+            started.set()
+            assert release.wait(timeout=10)
+        return original(**kwargs)
+
+    config = Config(
+        executors=[ThreadPoolExecutor(label='default', max_threads=2)],
+        run_dir=str(tmp_path / 'parsl'),
+    )
+    with (patch.object(method, '_callable', record_invocation),
+          cache.create_pool('recycle'), ParallelConfig(config),
+          ParallelContext() as ctx):
+        action = ctx.get_action('dummy_plugin', method.id)
+        first = action(data, *params)
+        try:
+            assert started.wait(timeout=5)
+            with (patch.object(ParallelContext, '_dispatch_action_',
+                               side_effect=AssertionError('dispatched')),
+                  pytest.raises(RuntimeError, match='already running')):
+                action(data, *params)
+            independent = action(other, *params)
+            Results._futures(independent)[0].result(timeout=5)
+            assert set(calls) == {1, 5}
+        finally:
+            release.set()
+        uuids = tuple(value.uuid for value in first)
+        with patch.object(ParallelContext, '_dispatch_action_',
+                          side_effect=AssertionError('dispatched')):
+            cached = action(data, *params)
+            assert tuple(value.uuid for value in cached) == uuids
+        assert calls.count(1) == 1
+
+
+def test_expired_invocation_owner_cannot_publish(tmp_path):
+    old = InvocationLease(tmp_path)
+    new = InvocationLease(tmp_path)
+    old.acquire()
+    try:
+        os.utime(old.path, (1, 1))
+        new.acquire()
+        try:
+            with pytest.raises(RuntimeError, match='Lost ownership'):
+                with old.guard():
+                    pytest.fail('Expired owner entered publication')
+            old.release()
+            with new.guard():
+                pass
+        finally:
+            new.release()
+    finally:
+        old.release()
+
+
+@pytest.mark.parametrize('wait_for_child', [False, True])
+def test_pipeline_can_explicitly_join_an_unreturned_child(tmp_path,
+                                                          wait_for_child):
+    data = Artifact.import_data('Mapping', {'s1': '4'})
+    plugin = get_dummy_plugin()
+    method = plugin.methods['increment_samples']
+    started, release = Event(), Event()
+
+    def increment(data, amount):
+        started.set()
+        assert release.wait(timeout=10)
+        raise ValueError('child failed')
+
+    def return_input(ctx, data):
+        child = ctx.get_action('dummy_plugin', method.id)(data, 1)
+        if wait_for_child:
+            child._result()
+        return data
+
+    config = Config(
+        executors=[ThreadPoolExecutor(label='default', max_threads=2)],
+        run_dir=str(tmp_path),
+    )
+    with (patch.dict(plugin.pipelines),
+          patch.object(method, '_callable', increment),
+          ParallelConfig(config)):
+        plugin.pipelines.register_function(
+            return_input, inputs={'data': Mapping}, parameters={},
+            outputs={'output': Mapping}, name='Return input', description='',
+        )
+        outcome = (pytest.raises(RuntimeError, match='child failed')
+                   if wait_for_child else nullcontext())
+        with outcome, ParallelContext() as ctx:
+            result = ctx.get_action('dummy_plugin', 'return_input')(data)
+            try:
+                assert started.wait(timeout=5)
+                if wait_for_child:
+                    assert not result.output._future_.done()
+                else:
+                    result.output._future_.result(timeout=5)
+                    assert result.output.view(dict) == {'s1': '4'}
+            finally:
+                release.set()
+            result.output.result()
+
+
+def test_pipeline_resumes_published_outputs_from_its_execution(tmp_path):
+    cache = Cache(tmp_path / 'cache')
+    data = Artifact.import_data(Mapping, {'s1': '4'})
+    plugin = get_dummy_plugin()
+    method = plugin.methods['increment_samples']
+    evaluate = method._callable
+    release, started = Event(), Event()
+    attempts = []
+    calls = []
+    fail = True
+
+    def increment(data, amount):
+        calls.append(amount)
+        if fail and amount == 2:
+            started.set()
+            assert release.wait(timeout=10)
+            raise ValueError('right child failed')
+        return evaluate(data, amount)
+
+    def paired(ctx, data):
+        attempts.append(data.uuid)
+        call = ctx.get_action('dummy_plugin', method.id)
+        return call(data, 1).output, call(data, 2).output
+
+    config = Config(
+        executors=[ThreadPoolExecutor(label='default', max_threads=4)],
+        run_dir=str(tmp_path / 'parsl'),
+    )
+    with (patch.dict(plugin.pipelines), patch.object(method, '_callable',
+                                                     increment),
+          ParallelConfig(config)):
+        plugin.pipelines.register_function(
+            paired, inputs={'data': Mapping}, parameters={},
+            outputs={'left': Mapping, 'right': Mapping}, name='Pair',
+            description='',
+        )
+        with (cache.create_pool('recycle'),
+              pytest.raises(RuntimeError, match='right child failed'),
+              ParallelContext() as ctx):
+            results = ctx.get_action('dummy_plugin', 'paired')(data)
+            try:
+                assert started.wait(timeout=5)
+                left = results.left._future_.result(timeout=5)
+                reserved = results.right._reserved_uuid
+                old_execution = load_action_yaml(
+                    left._archiver.path)['execution']
+                assert old_execution['attempt'] == 1
+                assert not results.right._future_.done()
+            finally:
+                release.set()
+            results._result()
+
+        fail = False
+        with (cache.create_pool('recycle', reuse=True),
+              ParallelContext() as ctx):
+            call = ctx.get_action('dummy_plugin', 'paired')
+            second = call(data)._result()
+            right_execution = load_action_yaml(
+                second.right._archiver.path)['execution']
+            assert second.left.uuid == left.uuid
+            assert second.right.uuid == reserved
+            assert right_execution['uuid'] == old_execution['uuid']
+            assert right_execution['attempt'] == 2
+            assert second.left.view(dict) == {'s1': '5'}
+            assert second.right.view(dict) == {'s1': '6'}
+            with patch.object(ParallelContext, '_dispatch_action_',
+                              side_effect=AssertionError('Cache hit ran')):
+                repeated = call(data)
+                assert repeated.left.uuid == second.left.uuid
+                assert repeated.right.uuid == second.right.uuid
+
+    assert len(attempts) == 2
+    assert sorted(calls) == [1, 2, 2]
+    assert not list((cache.path / 'mapped').rglob('result.json'))
 
 
 def test_two_mapped_producers_supply_a_cell_before_either_artifact(tmp_path):

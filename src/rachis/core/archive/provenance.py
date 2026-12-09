@@ -450,6 +450,8 @@ class ProvenanceCapture:
     def make_execution_section(self):
         execution = collections.OrderedDict()
         execution['uuid'] = str(self.uuid)
+        if getattr(self, 'attempt', None) is not None:
+            execution['attempt'] = self.attempt
         execution['runtime'] = runtime = collections.OrderedDict()
         runtime['start'] = start = _ts_to_date(self.start)
         runtime['end'] = end = _ts_to_date(self.end)
