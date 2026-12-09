@@ -7,9 +7,21 @@
 # ----------------------------------------------------------------------------
 
 import concurrent.futures
+from contextlib import contextmanager
 from types import MappingProxyType
 
+from rachis.sdk.futures import as_future
+from rachis.sdk.results import Results
+
 from .base import Context
+
+
+@contextmanager
+def _asynchronous_result_wrapper(frame):
+    """Wrap results supplied by outer binding in a completed future."""
+    yield
+    if isinstance(frame.results, Results):
+        frame.results = as_future(lambda: frame.results)
 
 
 def _subprocess_apply(frame):
@@ -24,6 +36,8 @@ def _subprocess_apply(frame):
 
 
 class AsynchronousContext(Context):
+    outer_bind_wrappers = (*Context.outer_bind_wrappers,
+                           _asynchronous_result_wrapper)
     execution_metadata = MappingProxyType({'type': 'asynchronous'})
 
     def _dispatch_action_(self, frame):
