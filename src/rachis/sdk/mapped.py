@@ -8,15 +8,14 @@
 
 """Bind coordinate calls before dispatch and assemble their outputs locally.
 
-Each worker enters the ordinary callable runner and commits a value, absence,
-or failure after the evaluation wrappers unwind. Downstream binding can use
-the cell futures while artifact assembly waits for publication prerequisites.
+Each worker enters the ordinary callable runner and stages its outcome after
+the evaluation wrappers unwind. The context determines when cell futures
+resolve. Assembly also waits for the input artifacts needed for provenance.
 """
 
 import copy
 import csv
 from concurrent.futures import Future, wait
-import os
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -51,10 +50,40 @@ from rachis.sdk.results import Results
 class CellView:
     """A cell view whose backing resources survive through output staging."""
 
-    opener: Callable
+    opener: Callable | None
+    start: str | None = None
+    end: str | None = None
+    transformers: tuple = ()
+    attempt: int = 1
 
+    @property
+    def present(self):
+        return self.opener is not None
+
+    @contextmanager
     def open(self, recorder=None):
-        return self.opener(recorder=recorder)
+        if self.present:
+            with self.opener(recorder=recorder) as value:
+                yield value
+        else:
+            yield None
+
+
+class CellError(RuntimeError):
+    """A cell that entered evaluation and failed there."""
+
+
+@dataclass(frozen=True)
+class StagedView:
+    path: Path
+    view_type: type | None
+
+    @contextmanager
+    def __call__(self, recorder=None):
+        if self.view_type is None:
+            yield _read_record(self.path)
+        else:
+            yield self.view_type(self.path, mode='r')
 
 
 @dataclass
@@ -86,35 +115,25 @@ def _open_axis_cell(reader, directory, coord, recorder=None):
     yield axis[coord]
 
 
-@contextmanager
-def _open_staged_view(path, view_type=None, recorder=None):
-    if view_type is not None:
-        yield view_type(path, mode='r')
-    else:
-        yield _read_record(path)
-
-
 def _stage_view(value, path):
     if isinstance(value, FormatBase):
         if Path(value.path).is_dir():
             shutil.copytree(value.path, path)
         else:
             shutil.copyfile(value.path, path)
-        return CellView(partial(_open_staged_view, path, type(value)))
+        return StagedView(path, type(value))
     _write_record(path, value)
-    return CellView(partial(_open_staged_view, path))
+    return StagedView(path, None)
 
 
 class CellFrame(Frame):
-    def __init__(self, parent, coordinate, inputs, outputs, path,
+    def __init__(self, parent, coordinate, inputs, outputs,
                  output_view_types):
         super().__init__(parent.action, parent.ctx, inputs,
                          next_phase=FramePhase.INNER_APPLY)
-        self.path = path
         self.output_coordinates = outputs
         self.coordinate = coordinate
         self.output_view_types = output_view_types
-        self.output_types = parent.output_types
 
 
 def _read_record(path):
@@ -127,25 +146,6 @@ def _write_record(path, value):
         dill.dump(value, stream)
 
 
-def read_commit(path):
-    """Read the winning attempt's directory or its recorded failure."""
-    return _read_record(path)
-
-
-def commit_attempt(path, attempt):
-    """Publish the completed attempt atomically on the shared filesystem."""
-    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
-        manifest = Path(directory) / 'attempt'
-        _write_record(manifest, attempt)
-        try:
-            os.link(manifest, path)
-        except FileExistsError:
-            if isinstance(attempt, Path):
-                shutil.rmtree(attempt)
-            attempt = read_commit(path)
-    return attempt
-
-
 def _realized_index(cells, *, into):
     def retain_present(settled):
         # A failed value still occupies its coordinate. Alignment can exclude
@@ -153,7 +153,7 @@ def _realized_index(cells, *, into):
         pairs = zip(cells.items(), settled, strict=True)
         present = {key: cell for (key, cell), future in pairs
                    if (future.cancelled() or future.exception() is not None
-                       or future.result() is not None)}
+                       or future.result().present)}
         return PreparedIndex(present)
 
     after_settled((cell.future for cell in cells.values()), retain_present,
@@ -192,12 +192,12 @@ def _prefix_cell(coordinate, writer, reader, reader_format, members):
     def collect(views):
         pairs = zip(members, views, strict=True)
         chunks = tuple((coord, view) for (coord, _), view in pairs
-                       if view is not None)
+                       if view.present)
         if chunks:
             return CellView(partial(
                 _open_prefix, coordinate, writer, reader, reader_format, chunks
             ))
-        return None
+        return CellView(None)
 
     return ProxyCell(after_all((cell.future for _, cell in members), collect))
 
@@ -296,7 +296,7 @@ def _index_argument(value, pattern, *, ctx, into=None):
     return after_all((result_as_future(value),), build, into=into)
 
 
-def plan_cells(frame, indexes, directory):
+def plan_cells(frame, indexes):
     signature = frame.action.signature
     broadcast = {
         name: value for name, value in frame.bound_arguments.items()
@@ -308,14 +308,13 @@ def plan_cells(frame, indexes, directory):
     rows = signature.solve_coordinates(
         {name: index.cells for name, index in indexes.items()}
     )
-    for number, (coordinate, selected) in enumerate(rows):
+    for coordinate, selected in rows:
         outputs = {
             name: pattern.to_axis_coord(coordinate)
             for name, pattern in signature.output_patterns.items()
         }
-        path = directory / f'{number}.cell'
         cells[coordinate] = CellFrame(
-            frame, coordinate, {**broadcast, **selected}, outputs, path,
+            frame, coordinate, {**broadcast, **selected}, outputs,
             output_view_types,
         )
     return cells, axes
@@ -337,23 +336,28 @@ def _as_view(value, annotation, recorder):
 
 @contextmanager
 def cell_workspace_wrapper(frame):
-    """Stage one invocation's views and trace in its attempt directory."""
-    frame.workspace = Path(tempfile.mkdtemp(dir=frame.path.parent))
+    """Return a view for each output after its payload has been staged."""
     try:
         yield
-        _write_record(frame.workspace / 'outputs', frame.results)
     except BaseException as error:
-        shutil.rmtree(frame.workspace)
+        for path in frame.staging_paths.values():
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
         if not isinstance(error, Exception):
             raise
-        raise RuntimeError(f'Mapped cell {frame.coordinate!r} failed: '
-                           f'{error}') from error
-    frame.results = frame.workspace
+        raise CellError(
+            f'Mapped cell {frame.coordinate!r} failed: {error}') from error
+    frame.results = {
+        name: CellView(opener, frame.start, frame.end, frame.transformers)
+        for name, opener in frame.results.items()
+    }
 
 
 @contextmanager
 def cell_provenance_wrapper(frame):
-    start = _ts_to_date(time.time()).isoformat()
+    frame.start = _ts_to_date(time.time()).isoformat()
     transforms = []
 
     def recorder(name):
@@ -362,11 +366,8 @@ def cell_provenance_wrapper(frame):
 
     frame.provenance = SimpleNamespace(transformation_recorder=recorder)
     yield
-    _write_record(frame.workspace / 'transformers', {
-        'start': start,
-        'end': _ts_to_date(time.time()).isoformat(),
-        'transformers': tuple(transforms),
-    })
+    frame.end = _ts_to_date(time.time()).isoformat()
+    frame.transformers = tuple(transforms)
 
 
 def _transform_recorder(append):
@@ -411,9 +412,8 @@ def cell_views_wrapper(frame):
         returned_views = checked_return_values(
             frame.results, len(signature.outputs))
         outputs = {}
-        for index, ((name, spec), value) in enumerate(
-            zip(signature.outputs.items(), returned_views)
-        ):
+        for (name, spec), value in zip(signature.outputs.items(),
+                                       returned_views, strict=True):
             args = get_args(spec.view_type)
             if value is None and type(None) in args:
                 outputs[name] = None
@@ -428,8 +428,7 @@ def cell_views_wrapper(frame):
             if axis_view is not view_type:
                 value = _as_view(
                     value, axis_view, recorder_for(('return', name)))
-            outputs[name] = _stage_view(
-                value, frame.workspace / str(index))
+            outputs[name] = _stage_view(value, frame.staging_paths[name])
         frame.results = outputs
 
 
@@ -461,11 +460,9 @@ def mapped_transforms_wrapper(frame):
         for name, index in frame.coordinate_indexes.items()
         if index.transforms
     }
-    frame.cell_times = {}
-    for coord, (attempt, _) in frame.attempts.items():
-        trace = _read_record(attempt / 'transformers')
-        frame.cell_times[coord] = (trace['start'], trace['end'])
-        for name, source, target, key in trace['transformers']:
+    for views in frame.attempts.values():
+        view = next(iter(views.values()))
+        for name, source, target, key in view.transformers:
             frame.transforms.setdefault(name, {})[source, target, key] = None
     for name in frame.action.signature.inputs:
         _record_transforms(provenance, name, frame.transforms.get(name))
@@ -476,13 +473,12 @@ def _write_outputs(frame):
     outputs = []
     for name in frame.output_types:
         selected = [
-            (frame.cells[coord].output_coordinates[name], views[name],
-             frame.cell_times[coord])
-            for coord, (_, views) in frame.attempts.items()
+            (frame.cells[coord].output_coordinates[name], views[name])
+            for coord, views in frame.attempts.items()
         ]
         with ExitStack() as resources:
             chunks = ((coord, resources.enter_context(view.open()))
-                      for coord, view, _ in selected if view is not None)
+                      for coord, view in selected if view.present)
             outputs.append((frame.axes[name].axis.write(chunks), selected))
     return outputs
 
@@ -493,8 +489,6 @@ def mapped_workspace_wrapper(frame):
         frame.workspace_cleanup = cleanup
         for index in frame.coordinate_indexes.values():
             cleanup.callback(index.close)
-        frame.directory = Path(cleanup.enter_context(
-            tempfile.TemporaryDirectory(dir=frame.ctx.cache.path)))
         try:
             yield
         finally:
@@ -518,9 +512,10 @@ def _archive_outputs(frame, written):
             writer = csv.writer(stream, delimiter='\t', lineterminator='\n')
             writer.writerow((*pattern.axes, 'attempt', 'outcome', 'start',
                              'end'))
-            for coord, value, (start, end) in selected:
-                outcome = 'filtered' if value is None else 'completed'
-                writer.writerow((*coord.values(), 1, outcome, start, end))
+            for coord, view in selected:
+                outcome = 'completed' if view.present else 'filtered'
+                writer.writerow((*coord.values(), view.attempt, outcome,
+                                 view.start, view.end))
         # The writer has already assembled the registered directory format.
         artifact = Artifact._from_view(
             spec.qiime_type, directory, type(directory), capture)
@@ -530,8 +525,16 @@ def _archive_outputs(frame, written):
 
 @contextmanager
 def mapped_cells_wrapper(frame):
-    frame.cells, frame.axes = plan_cells(
-        frame, frame.coordinate_indexes, frame.directory)
+    frame.cells, frame.axes = plan_cells(frame, frame.coordinate_indexes)
+    frame.directory = Path(frame.workspace_cleanup.enter_context(
+        tempfile.TemporaryDirectory(dir=frame.ctx.cache.get_tmp_path())))
+    for number, cell in enumerate(frame.cells.values()):
+        cell_directory = frame.directory / str(number)
+        cell_directory.mkdir()
+        cell.staging_paths = {
+            name: cell_directory / f'{index}.blob'
+            for index, name in enumerate(frame.output_types)
+        }
     yield
     futures = frame.cell_futures
     if futures.keys() != frame.cells.keys():
@@ -540,7 +543,7 @@ def mapped_cells_wrapper(frame):
     # Assembly owns its state while dispatch retains the exterior result.
     completed = copy.copy(frame)
 
-    def assemble(inputs, attempts, _):
+    def assemble(inputs, attempts):
         completed.bound_arguments = inputs
         completed.attempts = dict(zip(completed.cells, attempts, strict=True))
         with (
@@ -552,16 +555,9 @@ def mapped_cells_wrapper(frame):
         return _archive_outputs(completed, written)
 
     inputs_ready = result_as_future(frame.bound_arguments)
-    attempts = {
-        coord: after_all((futures[coord],), _read_attempt)
-        for coord in frame.cells
-    }
+    attempts = {coord: futures[coord] for coord in frame.cells}
     cells_ready = after_all(attempts.values(), tuple)
-    # Readers can use committed cells while a batch is still running.
-    batches_ready = after_all(frame.batch_futures, lambda _: None)
-    future = join(
-        (inputs_ready, cells_ready, batches_ready), assemble, ctx=frame.ctx,
-    )
+    future = join((inputs_ready, cells_ready), assemble, ctx=frame.ctx)
     frame.workspace_cleanup.callback(wait, (future,))
     outputs = []
     signature = frame.action.signature
@@ -569,7 +565,7 @@ def mapped_cells_wrapper(frame):
         cells = {
             cell.output_coordinates[name]: ProxyCell(
                 after_all((attempts[coord],), lambda values, name=name:
-                          values[0][1][name]))
+                          values[0][name]))
             for coord, cell in frame.cells.items()
         }
         filterable = type(None) in get_args(signature.outputs[name].view_type)
@@ -580,11 +576,6 @@ def mapped_cells_wrapper(frame):
             coordinate_index=after_all((), lambda _: index),
         ))
     frame.results = Results(frame.output_types, outputs)
-
-
-def _read_attempt(values):
-    attempt, = values
-    return attempt, _read_record(attempt / 'outputs')
 
 
 class MappedMethod(Method):
@@ -633,28 +624,20 @@ class MappedMethod(Method):
         with ExitStack() as stack:
             for wrapper in wrappers:
                 stack.enter_context(wrapper(frame))
-            frame.cell_futures, frame.batch_futures = (
-                frame.ctx._dispatch_cells_(
-                    frame.cells, cleanup=frame.workspace_cleanup)
-            )
+                if frame.results is not None:
+                    return frame.results
+            frame.cell_futures = frame.ctx._dispatch_cells_(
+                frame.cells)
+            frame.workspace_cleanup.callback(
+                wait, tuple(frame.cell_futures.values()))
         return frame.results
 
     def _inner_apply(self, frame):
-        if frame.path.is_file():
-            frame.results = read_commit(frame.path)
-        else:
-            try:
-                frame.bound_arguments = {
-                    name: value.result() if isinstance(value, ProxyCell)
-                    else value for name, value in frame.bound_arguments.items()
-                }
-                attempt = super()._inner_apply(frame)
-            except Exception as error:
-                attempt = error
-            frame.results = commit_attempt(frame.path, attempt)
-        if isinstance(frame.results, Exception):
-            raise frame.results
-        return frame.results
+        frame.bound_arguments = {
+            name: value.result() if isinstance(value, ProxyCell) else value
+            for name, value in frame.bound_arguments.items()
+        }
+        return super()._inner_apply(frame)
 
 
 def _close_ready_index(future):

@@ -36,8 +36,9 @@ from .format import (
 )
 from .mapped_axis import (
     SampleMappingAxis, AssignmentScoreAxis, StudentScoresAxis,
-    filter_samples, increment_samples, mapped_sample_pipeline,
-    filter_scores, sum_scores, mapped_scores_pipeline,
+    ScoresByAssignmentAxis, filter_samples, increment_samples, add_samples,
+    mapped_sample_pipeline, filter_scores, copy_student_scores, sum_scores,
+    sum_assignment_scores, mapped_scores_pipeline,
 )
 
 from .type import (IntSequence1, IntSequence2, IntSequence3, Mapping, FourInts,
@@ -216,6 +217,14 @@ dummy_plugin.methods.register_function(
     name='Increment samples',
     description='Increment each sample by the supplied amount.',
 )
+dummy_plugin.methods.register_function(
+    function=add_samples,
+    inputs={'left': Mapping, 'right': Mapping},
+    parameters={},
+    outputs=[('output', Mapping)],
+    name='Add samples',
+    description='Add values for samples present in both inputs.',
+)
 dummy_plugin.pipelines.register_function(
     function=mapped_sample_pipeline,
     inputs={'data': Mapping},
@@ -230,6 +239,7 @@ dummy_plugin.register_artifact_class(
     axes={
         ForEach['student']: StudentScoresAxis,
         ForEach['student', 'assignment']: AssignmentScoreAxis,
+        ForEach['assignment']: ScoresByAssignmentAxis,
     },
 )
 dummy_plugin.methods.register_function(
@@ -241,12 +251,28 @@ dummy_plugin.methods.register_function(
     description='Omit negative assignment scores.',
 )
 dummy_plugin.methods.register_function(
+    function=copy_student_scores,
+    inputs={'data': AssignmentScores},
+    parameters={},
+    outputs=[('output', AssignmentScores)],
+    name='Copy student scores',
+    description='Copy the assignment scores of each student.',
+)
+dummy_plugin.methods.register_function(
     function=sum_scores,
     inputs={'data': AssignmentScores},
     parameters={},
     outputs=[('totals', Mapping)],
     name='Sum scores',
     description='Sum retained assignment scores for each student.',
+)
+dummy_plugin.methods.register_function(
+    function=sum_assignment_scores,
+    inputs={'data': AssignmentScores},
+    parameters={},
+    outputs=[('totals', Mapping)],
+    name='Sum assignment scores',
+    description='Sum the scores of all students for each assignment.',
 )
 dummy_plugin.pipelines.register_function(
     function=mapped_scores_pipeline,
