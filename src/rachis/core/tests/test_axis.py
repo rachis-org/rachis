@@ -267,7 +267,11 @@ def test_coordinate_views_from_axis_reflection():
     data = Artifact.import_data('AssignmentScores', {
         's1/a1': '4', 's1/a2': '5', 's2/a1': '6',
     })
-    view_types = {('student',): dict, ('student', 'assignment'): str}
+    view_types = {
+        ('student',): dict,
+        ('student', 'assignment'): str,
+        ('assignment',): dict,
+    }
     assert {
         axis: {coord: data.view(view_types[axis], **coord)
                for coord in data.coords(*axis)}
@@ -281,6 +285,10 @@ def test_coordinate_views_from_axis_reflection():
             Coord(student='s1', assignment='a1'): '4',
             Coord(student='s1', assignment='a2'): '5',
             Coord(student='s2', assignment='a1'): '6',
+        },
+        ('assignment',): {
+            Coord(assignment='a1'): {'s1': '4', 's2': '6'},
+            Coord(assignment='a2'): {'s1': '5'},
         },
     }
 

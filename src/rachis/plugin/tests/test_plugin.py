@@ -143,7 +143,9 @@ class TestPlugin(unittest.TestCase):
                           'random_seed_method_never_set',
                           'raises_rachis_warning', 'filter_samples',
                           'increment_samples', 'mapped_sample_pipeline',
-                          'filter_scores', 'sum_scores',
+                          'add_samples', 'filter_scores',
+                          'copy_student_scores', 'sum_scores',
+                          'sum_assignment_scores',
                           'mapped_scores_pipeline'
                           })
         for action in actions.values():
@@ -196,7 +198,9 @@ class TestPlugin(unittest.TestCase):
                           'random_seed_method_set_twice',
                           'random_seed_method_never_set',
                           'raises_rachis_warning', 'filter_samples',
-                          'increment_samples', 'filter_scores', 'sum_scores'
+                          'increment_samples', 'add_samples', 'filter_scores',
+                          'copy_student_scores', 'sum_scores',
+                          'sum_assignment_scores'
                           })
         for method in methods.values():
             self.assertIsInstance(method, rachis.sdk.Method)

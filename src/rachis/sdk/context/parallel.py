@@ -6,20 +6,18 @@
 # The full license is in the file LICENSE, distributed with this software.
 # ----------------------------------------------------------------------------
 
-from concurrent.futures import Future, wait
+from concurrent.futures import Future
 from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass
-from threading import Thread
-from time import sleep
 from types import MappingProxyType
 
 from parsl.app.app import join_app, python_app
 from parsl.dataflow.errors import JoinError
 
 from rachis.sdk.action import Pipeline
-from rachis.sdk.futures import after_all, as_future, result_as_future
-from rachis.sdk.mapped import MappedMethod, ProxyCell, read_commit
+from rachis.sdk.futures import after_all, result_as_future
+from rachis.sdk.mapped import MappedMethod, ProxyCell
 from rachis.sdk.proxy import Proxy, ProxyArtifact, output_proxy
 from rachis.sdk.parallel_config import PARALLEL_CONFIG
 from rachis.sdk.results import Results
@@ -31,37 +29,6 @@ from .base import Context
 @dataclass(frozen=True)
 class _ResultDependency:
     index: int
-
-
-def _watch_cell_commits(pending):
-    """Settle each cell future as soon as its worker publishes an outcome."""
-    try:
-        while pending:
-            for path, (cell, batch) in list(pending.items()):
-                # Check completion before the file so a last-minute commit
-                # can still satisfy its cell future.
-                done = batch.done()
-                try:
-                    if path.is_file():
-                        outcome = read_commit(path)
-                        if isinstance(outcome, Exception):
-                            raise outcome
-                    elif done:
-                        batch.result()
-                        raise RuntimeError(f'Batch did not commit {path.name}')
-                    else:
-                        continue
-                except Exception as error:
-                    cell.set_exception(error)
-                else:
-                    cell.set_result(outcome)
-                del pending[path]
-            if pending:
-                sleep(0.01)
-    finally:
-        for cell, _ in pending.values():
-            if not cell.done():
-                cell.set_exception(RuntimeError('Cell watcher closed'))
 
 
 def _sieve_inputs(frame, types):
@@ -114,15 +81,27 @@ def _submit_batch(cells, executor):
         frame.bound_arguments = _map_arguments(frame, futures)
 
     def worker(frames, inputs=()):
+        outcomes = {}
         with frames[0].ctx.cache:
             for frame in frames:
                 frame.bound_arguments = _unmap_arguments(frame, inputs)
-                # Each frame publishes its outcome, including errors. A failed
-                # cell must not prevent the remaining cells from running.
-                as_future(frame)
+                try:
+                    outcome = frame()
+                except Exception as error:
+                    outcome = error
+                outcomes[frame.coordinate] = outcome
+        return outcomes
 
     frames[0].action._set_wrapper_name(worker, frames[0].action.id)
     return python_app(executors=[executor])(worker)(frames, inputs=futures)
+
+
+def _batch_cell(results, coordinate):
+    outcomes, = results
+    outcome = outcomes[coordinate]
+    if isinstance(outcome, Exception):
+        raise outcome
+    return outcome
 
 
 def _join_exception(job):
@@ -242,36 +221,32 @@ class ParallelContext(Context):
         return self.action_executor_mapping.get(
             action.plugin_id, {}).get(action.id, 'default')
 
-    def _dispatch_cells_(self, cells, *, cleanup):
+    def _dispatch_cells_(self, cells):
         if not cells:
-            return {}, ()
+            return {}
         batches = tuple(tuple(batch) for batch in self._batches(cells))
         scheduled = [coord for batch in batches for coord in batch]
         if len(scheduled) != len(cells) or set(scheduled) != cells.keys():
             raise ValueError('Batches must partition the planned cells')
         futures = {coord: Future() for coord in cells}
         executor = self._get_executor(next(iter(cells.values())).action)
-        pending = {}
-        jobs = []
-        try:
-            for batch in batches:
-                if not batch:
-                    continue
+        submitted = set()
+        for batch in batches:
+            if not batch:
+                continue
+            try:
                 job = _submit_batch(
                     (cells[coord] for coord in batch),
                     executor)
-                jobs.append(job)
-                pending.update((cells[coord].path, (futures[coord], job))
-                               for coord in batch)
-        finally:
-            if jobs:
-                # A batch can still use the workspace after publishing a cell.
-                cleanup.callback(wait, jobs)
-                watcher = Thread(target=_watch_cell_commits, args=(pending,),
-                                 daemon=True)
-                watcher.start()
-                cleanup.callback(watcher.join)
-        return futures, jobs
+            except BaseException as error:
+                for coord in cells.keys() - submitted:
+                    futures[coord].set_exception(error)
+                break
+            for coord in batch:
+                after_all((job,), lambda values, coord=coord:
+                          _batch_cell(values, coord), into=futures[coord])
+            submitted.update(batch)
+        return futures
 
     def _batches(self, cells):
         for coord in cells:
