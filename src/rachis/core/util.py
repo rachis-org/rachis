@@ -389,13 +389,19 @@ def touch_under_path(path):
     """Touches everything under a given path to ensure they don't get culled by
     Mac
     """
-    for directory, _, files in os.walk(path):
+    root = os.fspath(path)
+    mapped = os.path.join(root, 'mapped') + os.sep
+    for directory, _, files in os.walk(root):
         try:
             os.utime(directory, None, follow_symlinks=False)
         except FileNotFoundError:
             pass
 
         for file in files:
+            if ((directory == root or directory.startswith(mapped))
+                    and (file == 'LOCK' or file.startswith('LOCK|'))):
+                # flufl.lock stores lease expiry in the lock's mtime.
+                continue
             try:
                 os.utime(
                     os.path.join(directory, file), None, follow_symlinks=False)
