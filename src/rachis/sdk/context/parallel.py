@@ -16,7 +16,7 @@ from parsl.app.app import join_app, python_app
 from parsl.dataflow.errors import JoinError
 
 from rachis.sdk.action import Pipeline
-from rachis.sdk.futures import after_all, result_as_future
+from rachis.sdk.futures import after_all, after_settled, result_as_future
 from rachis.sdk.mapped import MappedMethod, ProxyCell
 from rachis.sdk.proxy import Proxy, ProxyArtifact, output_proxy
 from rachis.sdk.parallel_config import PARALLEL_CONFIG
@@ -129,7 +129,9 @@ def _submit_coordinator(body, coordinate_indexes=None):
                 body.ctx._scopes.pop()
                 body.ctx._defer_cleanup(cleanup)
 
-        return [*outputs, *children]
+        # Drain child work for cleanup. Returned results carry failures from
+        # their own dependencies, including any work the body explicitly joins.
+        return [*outputs, after_settled(children, lambda _: None)]
 
     def finish(job):
         error = _join_exception(job)
