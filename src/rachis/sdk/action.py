@@ -10,6 +10,7 @@ import copy
 import inspect
 import tempfile
 import textwrap
+from concurrent.futures import Future
 from contextlib import contextmanager, ExitStack
 from enum import Enum
 from itertools import chain
@@ -435,8 +436,7 @@ class Action:
         self._wrapper_signature = self.signature.to_inspect_signature()
         self._dynamic_call = self._outer_bind(
             lambda: rachis.sdk.Context(self), name='__call__')
-        self._dynamic_async = self._outer_bind(
-            lambda: rachis.sdk.AsynchronousContext(self), name='asynchronous')
+        self._dynamic_async = self._get_async_wrapper()
         self._dynamic_parsl = self._get_parsl_wrapper()
 
     def _validate_capture_holders(self, signature):
@@ -548,6 +548,19 @@ class Action:
                 stack.enter_context(wrapper(frame))
             frame.results = self._callable(**frame.transformed_arguments)
         return frame.results
+
+    def _get_async_wrapper(self):
+        call = self._outer_bind(lambda: rachis.sdk.AsynchronousContext(self))
+
+        def async_wrapper(*args, **kwargs):
+            results = call(*args, **kwargs)
+            if isinstance(results, Future):
+                return results
+            return as_future(lambda: results)
+
+        self._set_wrapper_properties(async_wrapper)
+        self._set_wrapper_name(async_wrapper, 'asynchronous')
+        return async_wrapper
 
     def _get_parsl_wrapper(self):
         def parsl_wrapper(*args, **kwargs):

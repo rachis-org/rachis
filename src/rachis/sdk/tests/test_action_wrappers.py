@@ -121,6 +121,16 @@ class TestActionWrappers(unittest.TestCase):
         self.assertEqual(first.out.uuid, second.out.uuid)
         self.assertEqual(observed, [second, second])
 
+    def test_asynchronous_adapts_immediate_results(self):
+        action = self.plugin.methods['no_input_method']
+        results = action()
+        with patch.object(action, '_outer_bind', return_value=lambda: results):
+            call = action._get_async_wrapper()
+
+        future = call()
+        self.assertIsInstance(future, Future)
+        self.assertIs(future.result(), results)
+
     def test_invalid_input_raises_with_a_named_pool(self):
         with TemporaryDirectory() as directory:
             cache = Cache(os.path.join(directory, 'cache'))
