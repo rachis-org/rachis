@@ -16,6 +16,7 @@ import distutils.dir_util
 import pathlib
 import json
 from contextlib import contextmanager
+from functools import partial
 from typing import Union, get_args, get_origin
 
 from rachis.core.format import FormatBase, report
@@ -31,6 +32,7 @@ import rachis.core.exceptions as exceptions
 
 from rachis.sdk.iresult import IResult
 from rachis.sdk.util import Sievable
+from rachis.util import duplicate
 
 # Note: Result, Artifact, and Visualization classes are in this file to avoid
 # circular dependencies between Result and its subclasses. Result is tightly
@@ -424,7 +426,8 @@ class Artifact(Result):
 
     @classmethod
     def _from_view(cls, type, view, view_type, provenance_capture,
-                   validate_level='min', *, uuid=None):
+                   validate_level='min', *, uuid=None,
+                   duplicate_data=False):
         type_raw = type
         if isinstance(type, str):
             type = rachis.sdk.parse_type(type)
@@ -453,10 +456,15 @@ class Artifact(Result):
             validation_object = pm.validators[type]
             validation_object(data=result, level=validate_level)
 
+        data_initializer = result.path._move_or_copy
+        if duplicate_data:
+            data_initializer = partial(shutil.copytree, result.path,
+                                       dirs_exist_ok=True,
+                                       copy_function=duplicate)
+
         artifact = cls.__new__(cls)
         artifact._archiver = archive.Archiver.from_data(
-            type, output_dir_fmt,
-            data_initializer=result.path._move_or_copy,
+            type, output_dir_fmt, data_initializer=data_initializer,
             provenance_capture=provenance_capture, uuid=uuid)
 
         return artifact
