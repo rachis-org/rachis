@@ -837,17 +837,11 @@ def test_recycle_commits_numbered_payloads(tmp_path):
             raise ValueError('retry the final cell')
         return original(data, amount)
 
-    def batches(ctx, cells):
-        coordinates = list(cells)
-        yield coordinates[:10]
-        yield coordinates[10:]
-
     config = Config(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path / 'parsl'),
     )
-    with (patch.object(method, '_callable', increment),
-          patch.object(ParallelContext, '_batches', batches)):
+    with patch.object(method, '_callable', increment):
         with (cache.create_pool('recycle'), ParallelConfig(config),
               pytest.raises(RuntimeError, match='retry the final cell'),
               ParallelContext() as ctx):
@@ -867,7 +861,7 @@ def test_recycle_commits_numbered_payloads(tmp_path):
                    for line in journal.read_text().splitlines()]
         assert {entry['attempt_id'] for entry in records} == {attempt.name}
         assert sum(len(entry['cells']) for entry in records) == 11
-        assert [failed for batch in records for failed in batch['failed']
+        assert [failed for record in records for failed in record['failed']
                 ] == [[12, 1]]
 
         # A late payload and an incomplete journal entry carry no commit.
