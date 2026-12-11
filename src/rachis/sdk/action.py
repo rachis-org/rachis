@@ -241,10 +241,10 @@ def method_output_wrapper(frame):
         if qtype.is_collection_type(qiime_type):
             qiime_type = qiime_type.fields[0]
 
-        def write(**options):
+        def write(uuid):
             artifact = Artifact._from_view(
                 qiime_type, view, spec.view_type, provenance.fork(name),
-                **options)
+                uuid=uuid)
             return frame.ctx.add_reference(artifact)
 
         return publisher.write(name, write)
@@ -265,9 +265,9 @@ def visualization_wrapper(frame):
                 "Received %r as a return value."
                 % (frame.action, frame.results))
         provenance = frame.ready_provenance.result()
-        def write(**options):
+        def write(uuid):
             visualization = rachis.sdk.Visualization._from_data_dir(
-                temp_dir, provenance.fork('visualization'), **options)
+                temp_dir, provenance.fork('visualization'), uuid=uuid)
             return frame.ctx.add_reference(visualization)
 
         output = OutputPublisher(frame).write('visualization', write)
@@ -313,14 +313,14 @@ def _alias_pipeline_output(name, qiime_type, output, provenance, ctx,
                 qiime_type.fields[0], value.type,
                 "%r member %r" % (name, key))
             aliased[str(key)] = publisher.write(
-                member, lambda **options: value._alias(
-                    member, provenance, ctx, refined_type, **options))
+                member, lambda uuid: value._alias(
+                    member, provenance, ctx, refined_type, uuid=uuid))
         return aliased
     refined_type = _intersect_pipeline_output_type(
         qiime_type, output.type, repr(name))
     return publisher.write(
-        name, lambda **options: output._alias(
-            name, provenance, ctx, refined_type, **options))
+        name, lambda uuid: output._alias(
+            name, provenance, ctx, refined_type, uuid=uuid))
 
 
 @contextmanager

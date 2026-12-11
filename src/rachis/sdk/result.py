@@ -245,8 +245,7 @@ class Result(IResult):
         self._archiver.save(filepath)
         return filepath
 
-    def _alias(self, name, provenance, ctx, qiime_type=None, *, uuid=None,
-               before_publish=None):
+    def _alias(self, name, provenance, ctx, qiime_type=None, *, uuid=None):
         self._assert_alias_type_refines_realized_type(qiime_type, self.type)
 
         if qiime_type is None:
@@ -270,7 +269,7 @@ class Result(IResult):
         alias = cls.__new__(cls)
         alias._archiver = archive.Archiver.from_data(
             qiime_type, self.format, clone_original, provenance_capture,
-            uuid=uuid, before_publish=before_publish)
+            uuid=uuid)
 
         return ctx.add_reference(alias)
 
@@ -425,8 +424,7 @@ class Artifact(Result):
 
     @classmethod
     def _from_view(cls, type, view, view_type, provenance_capture,
-                   validate_level='min', *, uuid=None,
-                   before_publish=None):
+                   validate_level='min', *, uuid=None):
         type_raw = type
         if isinstance(type, str):
             type = rachis.sdk.parse_type(type)
@@ -459,8 +457,7 @@ class Artifact(Result):
         artifact._archiver = archive.Archiver.from_data(
             type, output_dir_fmt,
             data_initializer=result.path._move_or_copy,
-            provenance_capture=provenance_capture,
-            uuid=uuid, before_publish=before_publish)
+            provenance_capture=provenance_capture, uuid=uuid)
 
         return artifact
 
@@ -586,8 +583,7 @@ class Visualization(Result):
         return type_ == rachis.core.type.Visualization
 
     @classmethod
-    def _from_data_dir(cls, data_dir, provenance_capture, *, uuid=None,
-                       before_publish=None):
+    def _from_data_dir(cls, data_dir, provenance_capture, *, uuid=None):
         # shutil.copytree doesn't allow the destination directory to exist.
         def data_initializer(destination):
             return distutils.dir_util.copy_tree(
@@ -597,8 +593,7 @@ class Visualization(Result):
         viz._archiver = archive.Archiver.from_data(
             rachis.core.type.Visualization, None,
             data_initializer=data_initializer,
-            provenance_capture=provenance_capture, uuid=uuid,
-            before_publish=before_publish)
+            provenance_capture=provenance_capture, uuid=uuid)
         return viz
 
     @classmethod

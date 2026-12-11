@@ -20,7 +20,7 @@ import yaml
 from flufl.lock import NotLockedError, TimeOutError
 from flufl.lock._lockfile import CLOCK_SLOP
 
-from rachis.core.cache import _FluflLock
+from rachis.core.cache import _FluflLock, _assert_owner
 from rachis.core.type import (
     CaptureHolder, HashableInvocation, IndexedCollectionElement,
     is_collection_type,
@@ -151,7 +151,7 @@ class RecycledInvocation:
 
 
     def begin(self, frame, lease):
-        with lease.guard(), self.pool.cache.lock:
+        with self.pool.cache.lock, lease.guard():
             reserve = [name for name, spec in self.outputs.items()
                        if not is_collection_type(spec.qiime_type)]
             state = self.pool._begin_invocation(
@@ -161,16 +161,6 @@ class RecycledInvocation:
         frame.output_uuids = {name: UUID(state['uuids'][name])
                               for name in reserve}
         frame.publication_claim = lease.path, lease.lock.claimfile
-
-
-def _assert_owner(path, expected):
-    try:
-        owner = path.read_text()
-        expiry = path.stat().st_mtime
-    except FileNotFoundError:
-        owner, expiry = None, 0
-    if owner != expected or time() > expiry + CLOCK_SLOP.total_seconds():
-        raise RuntimeError('Lost ownership of the recycled invocation')
 
 
 class OutputPublisher:
@@ -203,24 +193,19 @@ class OutputPublisher:
             if existing is not None and (pool.path / str(existing)).exists():
                 return pool.load(str(existing))
 
-    def _check_claim(self):
-        _assert_owner(*self.claim)
-
     def write(self, name, create):
         uuid = self.uuids.get(name) if isinstance(name, str) else None
-        if self.claim is None:
+        if self.claim is not None:
+            with self.cache.lock.for_publication(self.claim):
+                cached = self.lookup(name)
+                if cached is not None:
+                    return cached
+        with self.cache.lock.require_claim(self.claim):
             return create(uuid=uuid)
-        with self.cache.lock:
-            self._check_claim()
-            cached = self.lookup(name)
-            if cached is not None:
-                return cached
-        return create(uuid=uuid, before_publish=self._check_claim)
 
     def record_empty(self, name):
         if self.claim is not None:
-            with self.cache.lock:
-                self._check_claim()
+            with self.cache.lock.for_publication(self.claim):
                 manifest = self.claim[0].with_name('invocation.yaml')
                 state = yaml.safe_load(manifest.read_text())
                 names = set(state.get('empty_outputs', ()))

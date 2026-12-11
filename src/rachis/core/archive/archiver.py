@@ -325,13 +325,6 @@ class Archiver:
         return path, cache
 
     @classmethod
-    def _destroy_temp_path(cls, process_alias):
-        from rachis.core.cache import get_cache
-
-        cache = get_cache()
-        cache.process_pool.remove(str(process_alias))
-
-    @classmethod
     def get_format_class(cls, version) -> ArchiveFormat | None:
         if '.' in version:
             major, minor = version.split('.')
@@ -406,6 +399,7 @@ class Archiver:
     def load(cls, filepath, *args, replay=False):
         archive = cls.get_archive(filepath)
         path, cache = cls._make_temp_path(archive.uuid)
+        process_alias = None
 
         try:
             Format = cls.get_format_class(archive.version)
@@ -423,10 +417,10 @@ class Archiver:
             return ref
         # We really just want to kill these paths if anything at all goes wrong
         # Exceptions including keyboard interrupts are re-raised
-        except:  # noqa: E722
-            cls._destroy_temp_path(archive.uuid)
-            if 'process_alias' in vars():
-                cls._destroy_temp_path(process_alias)
+        except BaseException:
+            cache.process_pool.remove(path.parent.name)
+            if process_alias is not None:
+                cache.process_pool.remove(process_alias)
             raise
 
     @classmethod
@@ -447,10 +441,11 @@ class Archiver:
 
     @classmethod
     def from_data(cls, type, format, data_initializer, provenance_capture, *,
-                  uuid=None, before_publish=None):
+                  uuid=None):
         if uuid is None:
             uuid = _uuid.uuid4()
         path, cache = cls._make_temp_path(uuid)
+        process_alias = None
 
         try:
             rec = _Archive.setup(uuid, path, cls.CURRENT_FORMAT_VERSION,
@@ -460,8 +455,7 @@ class Archiver:
             Format.write(rec, type, format, data_initializer,
                          provenance_capture)
 
-            process_alias, data_path = cache._rename_to_data(
-                uuid, path, before_publish=before_publish)
+            process_alias, data_path = cache._rename_to_data(uuid, path)
             rec = ArchiveRecord(data_path, data_path / _Archive.VERSION_FILE,
                                 uuid, cls.CURRENT_FORMAT_VERSION,
                                 rachis.__version__)
@@ -469,10 +463,10 @@ class Archiver:
             return ref
         # We really just want to kill these paths if anything at all goes wrong
         # Exceptions including keyboard interrupts are re-raised
-        except:  # noqa: E722
-            cls._destroy_temp_path(uuid)
-            if 'process_alias' in vars():
-                cls._destroy_temp_path(process_alias)
+        except BaseException:
+            cache.process_pool.remove(path.parent.name)
+            if process_alias is not None:
+                cache.process_pool.remove(process_alias)
             raise
 
     def __init__(self, path, process_alias, fmt, cache):

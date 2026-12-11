@@ -518,11 +518,11 @@ def _archive_outputs(frame, written):
                 outcome = 'completed' if view.present else 'filtered'
                 writer.writerow((*coord.values(), view.attempt, outcome,
                                  view.start, view.end))
-        def write(**options):
+        def write(uuid):
             # The writer has assembled the registered directory format.
             artifact = Artifact._from_view(
                 spec.qiime_type, directory, type(directory), capture,
-                **options)
+                uuid=uuid)
             return frame.ctx.add_reference(artifact)
 
         artifacts.append(publisher.write(name, write))

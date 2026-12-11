@@ -45,11 +45,13 @@ import tempfile
 import warnings
 import threading
 import uuid
+from contextvars import ContextVar
 from sys import maxsize
 from random import randint
 from datetime import timedelta
 
 import flufl.lock
+from flufl.lock._lockfile import CLOCK_SLOP
 
 import rachis
 from .path import ArchivePath
@@ -70,6 +72,8 @@ framework: %s
 _CACHE = threading.local()
 _CACHE.cache = None
 _CACHE.temp_cache = None
+
+_PUBLICATION_CLAIMS = ContextVar('publication_claims', default={})
 
 # TODO: Do we want this on the thread local? I feel like maybe we do
 # Keep track of every cache used by this process for cleanup later
@@ -337,6 +341,16 @@ class _FluflLock(flufl.lock.Lock):
             super().__init__(*args, **kwargs)
 
 
+def _assert_owner(path, expected):
+    try:
+        owner = path.read_text()
+        expiry = path.stat().st_mtime
+    except FileNotFoundError:
+        owner, expiry = None, 0
+    if owner != expected or time.time() > expiry + CLOCK_SLOP.total_seconds():
+        raise RuntimeError('Lost ownership of the recycled invocation')
+
+
 class MEGALock(tm):
     """We need to lock out other processes with flufl, but we also need to
     lock out other threads with a Python thread lock (because parsl
@@ -380,6 +394,26 @@ class MEGALock(tm):
                 self.flufl_lock.unlock()
         finally:
             self.thread_lock.release()
+
+    @contextlib.contextmanager
+    def require_claim(self, claim):
+        """Register the expected lease owner for publications in this scope."""
+        claims = _PUBLICATION_CLAIMS.get()
+        token = _PUBLICATION_CLAIMS.set(claims | {self.flufl_fp: claim})
+        try:
+            yield
+        finally:
+            _PUBLICATION_CLAIMS.reset(token)
+
+    @contextlib.contextmanager
+    def for_publication(self, claim=None):
+        """Lock a shared write and validate the applicable claim."""
+        if claim is None:
+            claim = _PUBLICATION_CLAIMS.get().get(self.flufl_fp)
+        with self:
+            if claim is not None:
+                _assert_owner(*claim)
+            yield
 
     def __getstate__(self):
         lockless_dict = self.__dict__.copy()
@@ -1291,8 +1325,7 @@ class Cache:
                     Result._from_archiver(Archiver.load_raw(destination, self))
                 existing.merge_annotations(ref)
 
-    def _rename_to_data(self, uuid, src, *args, replay=False,
-                        before_publish=None):
+    def _rename_to_data(self, uuid, src, *args, replay=False):
         """Takes some data in src and renames it into the cache's data dir. It
         then ensures there are symlinks for this data in the process pool and
         the named pool if one exists. This is generally used to move data from
@@ -1317,9 +1350,7 @@ class Cache:
 
         dest = self.data / uuid
         alias = os.path.split(src)[0]
-        with self.lock:
-            if before_publish is not None:
-                before_publish()
+        with self.lock.for_publication():
             # Rename errors if the destination already exists
             if not os.path.exists(dest):
                 os.rename(src, dest)

@@ -13,8 +13,10 @@ from functools import partial
 import os
 from tempfile import TemporaryDirectory
 from threading import Event, current_thread
+from types import SimpleNamespace
 from typing import Annotated
 from unittest.mock import patch
+from uuid import uuid4
 
 from parsl import Config
 from parsl.dataflow.errors import DependencyError
@@ -44,7 +46,7 @@ from rachis.sdk.futures import after_all, as_future
 from rachis.sdk.mapped import ProxyCell, coordinate_index
 from rachis.sdk.parallel_config import ParallelConfig
 from rachis.sdk.proxy import ProxyArtifact
-from rachis.sdk.recycle import InvocationLease
+from rachis.sdk.recycle import InvocationLease, OutputPublisher
 
 
 class SerializingExecutor(ThreadPoolExecutor):
@@ -840,6 +842,56 @@ def test_expired_invocation_owner_cannot_publish(tmp_path):
             new.release()
     finally:
         old.release()
+
+
+def test_lost_publication_claim_cleans_only_its_staging(tmp_path):
+    cache = Cache(tmp_path / 'cache')
+    pool = cache.create_pool('recycle')
+    old = InvocationLease(tmp_path)
+    new = InvocationLease(tmp_path)
+    output_uuid = uuid4()
+    format = PluginManager().get_directory_format(Mapping)
+    staging = []
+
+    def stage_stale_output(destination):
+        staging.append(destination.parent.parent)
+        (destination / 'mapping.tsv').write_text('s1\tstale\n')
+        with cache.lock:
+            os.utime(old.path, (1, 1))
+            new.acquire()
+        with cache.lock.require_claim((new.path, new.lock.claimfile)):
+            Artifact._from_view(
+                Mapping, {'s1': 'replacement'}, dict,
+                ImportProvenanceCapture(), uuid=output_uuid,
+            )
+
+    def create(uuid):
+        return Archiver.from_data(
+            Mapping, format, stage_stale_output,
+            ImportProvenanceCapture(), uuid=uuid,
+        )
+
+    with pool:
+        with cache.lock:
+            old.acquire()
+        try:
+            publisher = OutputPublisher(SimpleNamespace(
+                ctx=Context(),
+                publication_claim=(old.path, old.lock.claimfile),
+                execution_uuid=uuid4(),
+                output_uuids={'output': output_uuid},
+            ))
+            with pytest.raises(RuntimeError, match='Lost ownership'):
+                publisher.write('output', create)
+
+            staged, = staging
+            assert not staged.exists()
+            assert (pool.path / str(output_uuid)).is_symlink()
+            assert pool.load(str(output_uuid)).view(dict) == {
+                's1': 'replacement'}
+        finally:
+            old.release()
+            new.release()
 
 
 @pytest.mark.parametrize('wait_for_child', [False, True])
