@@ -15,23 +15,29 @@ resolve. Assembly also waits for the input artifacts needed for provenance.
 
 import copy
 import csv
+from base64 import b64encode
 from concurrent.futures import Future, wait
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import chain
+import json
 from pathlib import Path
 import shutil
 import tempfile
 import time
 from types import SimpleNamespace
 from typing import Callable, get_args
+from uuid import uuid4
 
 import dill
+import yaml
 
 from rachis.core import transform
 from rachis.core.archive.provenance import ActionProvenanceCapture, _ts_to_date
 from rachis.core.axis import Coord
+from rachis.core.path import OutPath
+from rachis.core.util import get_view_name
 from rachis.metadata import Metadata
 from rachis.plugin.model.base import FormatBase
 from rachis.sdk.action import (
@@ -42,7 +48,9 @@ from rachis.sdk.action import (
 from rachis.sdk.plugin_manager import PluginManager
 from rachis.sdk.futures import after_all, after_settled, join, result_as_future
 from rachis.sdk.proxy import ProxyArtifact
-from rachis.sdk.recycle import OutputPublisher, recycle_lookup_wrapper
+from rachis.sdk.recycle import (
+    OutputPublisher, _assert_owner, recycle_lookup_wrapper,
+)
 from rachis.sdk.result import Artifact
 from rachis.sdk.results import Results
 
@@ -314,10 +322,15 @@ def plan_cells(frame, indexes):
             name: pattern.to_axis_coord(coordinate)
             for name, pattern in signature.output_patterns.items()
         }
-        cells[coordinate] = CellFrame(
+        cell = cells[coordinate] = CellFrame(
             frame, coordinate, {**broadcast, **selected}, outputs,
             output_view_types,
         )
+        cell.input_coordinates = {
+            name: (None if value is None else
+                   signature.input_patterns[name].to_axis_coord(coordinate))
+            for name, value in selected.items()
+        }
     return cells, axes
 
 
@@ -522,6 +535,7 @@ def _archive_outputs(frame, written):
             # The writer has assembled the registered directory format.
             artifact = Artifact._from_view(
                 spec.qiime_type, directory, type(directory), capture,
+                duplicate_data=isinstance(directory.path, OutPath),
                 **options)
             return frame.ctx.add_reference(artifact)
 
@@ -532,15 +546,6 @@ def _archive_outputs(frame, written):
 @contextmanager
 def mapped_cells_wrapper(frame):
     frame.cells, frame.axes = plan_cells(frame, frame.coordinate_indexes)
-    frame.directory = Path(frame.workspace_cleanup.enter_context(
-        tempfile.TemporaryDirectory(dir=frame.ctx.cache.get_tmp_path())))
-    for number, cell in enumerate(frame.cells.values()):
-        cell_directory = frame.directory / str(number)
-        cell_directory.mkdir()
-        cell.staging_paths = {
-            name: cell_directory / f'{index}.blob'
-            for index, name in enumerate(frame.output_types)
-        }
     yield
     futures = frame.cell_futures
     if futures.keys() != frame.cells.keys():
@@ -585,6 +590,275 @@ def mapped_cells_wrapper(frame):
     frame.results = Results(frame.output_types, outputs)
 
 
+@contextmanager
+def mapped_store_wrapper(frame):
+    """Allocate cell paths and publish their outcomes on the driver."""
+    store = CellStore(frame)
+    pending = {}
+    cached = {}
+    for coord, cell in frame.cells.items():
+        views = store.committed.get(store.slots[coord])
+        if views is None:
+            cell.staging_paths = store.staging_paths(coord)
+            pending[coord] = cell
+        else:
+            future = Future()
+            future.set_result(views)
+            cached[coord] = future
+
+    if pending:
+        store.create_attempt()
+    frame.pending_cells = pending
+    yield
+    dispatched = frame.cell_futures
+    if dispatched.keys() != pending.keys():
+        raise ValueError('Cell dispatch must return each coordinate once')
+    if store.claim is not None:
+        # A synchronous dispatcher has already completed its cells. Commit
+        # those together, then publish each remaining cell as it settles.
+        ready = {coord for coord, future in dispatched.items()
+                 if future.done()}
+        groups = chain(
+            (tuple(coord for coord in dispatched if coord in ready),)
+            if ready else (),
+            ((coord,) for coord in dispatched if coord not in ready),
+        )
+        committed = {}
+        for group in groups:
+            batch = after_settled((dispatched[coord] for coord in group),
+                                  partial(store.commit, group))
+            for coord in group:
+                committed[coord] = after_all(
+                    (batch,), partial(_committed_cell, coordinate=coord))
+        dispatched = committed
+    frame.cell_futures = cached | dispatched
+
+
+def _coordinate_value(value):
+    if type(value) in (str, int, float, bool, type(None)):
+        return value
+    if type(value) is tuple:
+        return {'tuple': [_coordinate_value(item) for item in value]}
+    # Axis values can also be user-defined hashable Python objects.
+    return {'pickle': b64encode(dill.dumps(value)).decode('ascii')}
+
+
+def _coordinate_record(coordinate):
+    return [[name, _coordinate_value(value)]
+            for name, value in coordinate.items()]
+
+
+def _slot_key(record):
+    return json.dumps(record, sort_keys=True, separators=(',', ':'))
+
+
+class CellStore:
+    """Numbered payloads scoped to one attempt, with a journal for reuse."""
+
+    def __init__(self, frame):
+        self.cache = frame.ctx.cache
+        self.claim = frame.publication_claim
+        self.axes = frame.axes
+        self.attempt_id = str(uuid4())
+        self.attempts = {}
+        self.committed = {}
+        self.slots = {coord: slot for slot, coord
+                      in enumerate(frame.cells, start=1)}
+        self.width = len(str(len(self.slots)))
+
+        if self.claim is None:
+            parent = Path(self.cache.get_tmp_path()) / 'mapped'
+            parent.mkdir(exist_ok=True)
+            self.root = Path(frame.workspace_cleanup.enter_context(
+                tempfile.TemporaryDirectory(dir=parent)))
+            frame.output_uuids = {name: uuid4() for name in frame.output_types}
+        else:
+            self.root = self.claim[0].parent
+        frame.directory = self.root
+        self.output_uuids = frame.output_uuids
+        if self.claim is not None:
+            with self.cache.lock:
+                _assert_owner(*self.claim)
+                self._initialize_recycle(frame)
+
+    def _initialize_recycle(self, frame):
+        plan = {
+            coord: {
+                'coordinate': _coordinate_record(coord),
+                'outputs': {name: _coordinate_record(output)
+                            for name, output in cell.output_coordinates.items()
+                            if output != coord},
+                'inputs': {name: None if source is None
+                           else _coordinate_record(source)
+                           for name, source in cell.input_coordinates.items()},
+            }
+            for coord, cell in frame.cells.items()
+        }
+        manifest_path = self.root / 'invocation.yaml'
+        loader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+        manifest = yaml.load(manifest_path.read_text(), Loader=loader)
+        journal = 'cell-commits.jsonl'
+        if manifest.get('isolate_cell_journal'):
+            journal = f'cell-commits.{frame.execution_uuid}.jsonl'
+        self.journal = self.root / journal
+        records = manifest.setdefault('slots', [])
+        self.legacy_width = manifest.setdefault(
+            'legacy_slot_width', len(str(len(records))))
+        if all('optional' not in pattern.coverage for pattern in
+               frame.action.signature.input_patterns.values()):
+            # The old plans omitted input selections. With matched and
+            # required inputs those selections are fixed by the coordinate.
+            inferred = {
+                _slot_key({k: v for k, v in record.items() if k != 'inputs'}):
+                    record['inputs']
+                for record in plan.values()
+            }
+            for record in records:
+                if 'inputs' not in record and _slot_key(record) in inferred:
+                    record['inputs'] = inferred[_slot_key(record)]
+
+        slots = {_slot_key(record): slot for slot, record
+                 in enumerate(records, start=1)}
+        for coord, record in plan.items():
+            key = _slot_key(record)
+            if key not in slots:
+                records.append(record)
+                slots[key] = len(records)
+            self.slots[coord] = slots[key]
+        self.width = len(str(len(records)))
+        manifest.setdefault('views', {
+            name: {'uuid': str(self.output_uuids[name]),
+                   'type': get_view_name(axis.view_type)}
+            for name, axis in self.axes.items()
+        })
+        self.cache.named_pool._write_invocation(manifest_path, manifest)
+        if self.journal.exists():
+            self._recover()
+
+    def _cell_directory(self, name, attempt_id):
+        return (self.root / str(self.output_uuids[name])
+                / 'attempts' / attempt_id / 'cells')
+
+    def create_attempt(self):
+        for name in self.output_uuids:
+            self._cell_directory(name, self.attempt_id).mkdir(
+                parents=True, exist_ok=True)
+
+    def _path(self, name, slot, attempt_id, width):
+        return (self._cell_directory(name, attempt_id)
+                / f'{slot:0{width}d}.blob')
+
+    def staging_paths(self, coord):
+        return {
+            name: self._path(name, self.slots[coord], self.attempt_id,
+                             self.width)
+            for name in self.output_uuids
+        }
+
+    def _views(self, slot, attempt_id, width, metadata, filtered):
+        return {
+            name: replace(
+                metadata, opener=None if name in filtered else StagedView(
+                    self._path(name, slot, attempt_id, width),
+                    axis.view_type if issubclass(axis.view_type, FormatBase)
+                    else None),
+            )
+            for name, axis in self.axes.items()
+        }
+
+    def _recover(self):
+        types = {get_view_name(view): view
+                 for source, targets in PluginManager().transformers.items()
+                 for view in (source, *targets)}
+        with self.journal.open('r+b') as stream:
+            while line := stream.readline():
+                if not line.endswith(b'\n'):
+                    stream.truncate(stream.tell() - len(line))
+                    break
+                batch = json.loads(line)
+                self.attempts.update(batch['failed'])
+                attempt_id = batch['attempt_id']
+                width = batch.get('slot_width', self.legacy_width)
+                for record in batch['cells']:
+                    slot = record['slot']
+                    metadata = CellView(
+                        None, record['start'], record['end'],
+                        tuple((tuple(name) if isinstance(name, list) else name,
+                               source, target,
+                               tuple(types[t] for t in key) if key else None)
+                              for name, source, target, key
+                              in batch['traces'][record['trace']]),
+                        record['attempt'],
+                    )
+                    self.attempts[slot] = metadata.attempt
+                    views = self._views(
+                        slot, attempt_id, width, metadata, record['filtered'])
+                    if all(not view.present or view.opener.path.exists()
+                           for view in views.values()):
+                        self.committed[slot] = views
+
+    @staticmethod
+    def _record(slot, view, filtered):
+        return {
+            'slot': slot, 'attempt': view.attempt,
+            'start': view.start, 'end': view.end, 'filtered': filtered,
+            'transformers': tuple(
+                (name, source, target,
+                 tuple(map(get_view_name, key)) if key else None)
+                for name, source, target, key in view.transformers
+            ),
+        }
+
+    def _append(self, records, failed):
+        if records or failed:
+            traces = {}
+            for record in records:
+                trace = record.pop('transformers')
+                record['trace'] = traces.setdefault(trace, len(traces))
+            _assert_owner(*self.claim)
+            batch = json.dumps({
+                'attempt_id': self.attempt_id, 'slot_width': self.width,
+                'cells': records,
+                'failed': failed, 'traces': list(traces),
+            }, separators=(',', ':'))
+            with self.journal.open('a', encoding='utf-8') as stream:
+                stream.write(batch + '\n')
+
+    def commit(self, coordinates, futures):
+        outcomes = {}
+        records = []
+        failed = []
+        with self.cache.lock:
+            _assert_owner(*self.claim)
+            for coord, future in zip(coordinates, futures, strict=True):
+                slot = self.slots[coord]
+                attempt = self.attempts.get(slot, 0) + 1
+                try:
+                    views = future.result()
+                except BaseException as error:
+                    outcomes[coord] = error
+                    if isinstance(error, CellError):
+                        failed.append((slot, attempt))
+                    continue
+                numbered = {name: replace(view, attempt=attempt)
+                            for name, view in views.items()}
+                metadata = next(iter(numbered.values()))
+                filtered = [name for name, view in views.items()
+                            if not view.present]
+                outcomes[coord] = numbered
+                records.append(self._record(slot, metadata, filtered))
+            self._append(records, failed)
+        return outcomes
+
+
+def _committed_cell(values, coordinate):
+    outcomes, = values
+    outcome = outcomes[coordinate]
+    if isinstance(outcome, BaseException):
+        raise outcome
+    return outcome
+
+
 class MappedMethod(Method):
     """Bind a map, dispatch its cells, and gather their exterior outputs."""
 
@@ -595,6 +869,7 @@ class MappedMethod(Method):
         mapped_workspace_wrapper,
         recycle_lookup_wrapper,
         mapped_cells_wrapper,
+        mapped_store_wrapper,
     )
     inner_apply_wrappers = (
         cell_workspace_wrapper,
@@ -635,7 +910,7 @@ class MappedMethod(Method):
                 if frame.results is not None:
                     return frame.results
             frame.cell_futures = frame.ctx._dispatch_cells_(
-                frame.cells)
+                frame.pending_cells)
             # Drain dispatched cells before removing their workspace if
             # binding fails before assembly is wired up.
             frame.workspace_cleanup.callback(
