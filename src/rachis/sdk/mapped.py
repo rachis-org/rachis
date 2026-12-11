@@ -628,6 +628,8 @@ class MappedMethod(Method):
                     return frame.results
             frame.cell_futures = frame.ctx._dispatch_cells_(
                 frame.cells)
+            # Drain dispatched cells before removing their workspace if
+            # binding fails before assembly is wired up.
             frame.workspace_cleanup.callback(
                 wait, tuple(frame.cell_futures.values()))
         return frame.results
