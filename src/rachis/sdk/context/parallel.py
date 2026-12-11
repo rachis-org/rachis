@@ -16,7 +16,7 @@ from parsl.app.app import join_app, python_app
 from parsl.dataflow.errors import JoinError
 
 from rachis.sdk.action import Pipeline
-from rachis.sdk.futures import after_all, after_settled, result_as_future
+from rachis.sdk.futures import after_settled, result_as_future
 from rachis.sdk.mapped import MappedMethod, ProxyCell
 from rachis.sdk.proxy import Proxy
 from rachis.sdk.parallel_config import PARALLEL_CONFIG
