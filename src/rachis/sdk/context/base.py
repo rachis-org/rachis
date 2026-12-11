@@ -6,46 +6,17 @@
 # The full license is in the file LICENSE, distributed with this software.
 # ----------------------------------------------------------------------------
 from concurrent.futures import CancelledError, Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from types import MappingProxyType
-import warnings
 
 from rachis.plugin import IContext
-from rachis.core.type.util import is_collection_type
-from rachis.core.type import HashableInvocation
 from rachis.core.cache import get_cache
 import rachis.sdk
 from rachis.sdk.futures import as_future
-from rachis.sdk.proxy import contains_proxy
-
-
-def _validate_collection(collection_order):
-    """Validate that all indexed items in the collection agree on how
-    large the collection should be and that we have that many elements.
-    """
-    if not all([
-        elem.total == collection_order[0].total
-        for elem in collection_order]) \
-            or len(collection_order) != collection_order[0].total:
-        warnings.warn("Incomplete collection found when recycling, "
-                      "collection will be remade")
-        return False
-
-    return True
-
-
-@contextmanager
-def cache_lookup_wrapper(frame):
-    ctx = frame.ctx
-    if (frame.results is None and ctx._parent is not None
-            and ctx.cache.named_pool is not None
-            and not contains_proxy(frame.bound_arguments)):
-        frame.results = ctx._check_cache(frame.bound_arguments)
-    yield
 
 
 class Context(IContext):
-    outer_bind_wrappers = (cache_lookup_wrapper,)
+    outer_bind_wrappers = ()
     inner_bind_wrappers = ()
     inner_apply_wrappers = ()
     execution_metadata = MappingProxyType({'type': 'synchronous'})
@@ -134,62 +105,6 @@ class Context(IContext):
         mapping to keep the workspace alive until queued work finishes.
         """
         return {coord: as_future(cell) for coord, cell in cells.items()}
-
-    def _check_cache(self, bound_arguments):
-        plugin = self.action_obj.plugin_id.replace('_', '-')
-        plugin_action = f'{plugin}:{self.action_obj.id}'
-
-        # Match the provenance representation, including unkeyed List inputs.
-        signature = self.action_obj.signature
-        arguments = []
-        for name, value in bound_arguments.items():
-            if (name in signature.inputs
-                    and isinstance(value, rachis.sdk.ResultCollection)):
-                value = signature._shape_collection_input(
-                    value, signature.inputs[name])
-            arguments.append({name: value})
-
-        invocation = HashableInvocation(plugin_action, arguments)
-        if invocation in self.cache.named_pool.index:
-            # It is conceivable that since we created our index the
-            # pool we indexed has been destroyed. If that is the
-            # case we want to just continue on and rerun the action
-            try:
-                return self._load_cache(invocation)
-            except KeyError:
-                pass
-
-    def _load_cache(self, invocation):
-        """Load cached results
-        """
-        cached_outputs = self.cache.named_pool.index[invocation]
-        loaded_outputs = {}
-
-        for name, _type in self.action_obj.signature.outputs.items():
-            if is_collection_type(_type.qiime_type):
-                loaded_collection = rachis.sdk.ResultCollection()
-                cached_collection = cached_outputs[name]
-
-                # Get the order we should load collection items in
-                collection_order = list(cached_collection.keys())
-                if not _validate_collection(collection_order):
-                    return None
-                collection_order.sort(key=lambda x: x.idx)
-
-                for elem_info in collection_order:
-                    elem = cached_collection[elem_info]
-                    loaded_elem = self.cache.named_pool.load(elem)
-                    loaded_collection[
-                        elem_info.item_name] = loaded_elem
-
-                loaded_outputs[name] = loaded_collection
-            else:
-                output = cached_outputs[name]
-                loaded_outputs[name] = \
-                    self.cache.named_pool.load(output)
-
-        return rachis.sdk.Results(
-            loaded_outputs.keys(), loaded_outputs.values())
 
     def get_action(self, plugin: str, action: str):
         """Return a function matching the callable API of an action.
