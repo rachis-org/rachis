@@ -803,6 +803,18 @@ class Metadata(_MetadataBase):
         merged_md._add_artifacts(artifacts)
         return merged_md
 
+    def _iter_rows(self):
+        """Yield one-row metadata with the original column definitions."""
+        missing_schemes = {
+            name: properties.missing_scheme
+            for name, properties in self.columns.items()
+        }
+        for position, id_ in enumerate(self.ids):
+            row = self.__class__(self._dataframe.iloc[position:position + 1],
+                                 column_missing_schemes=missing_schemes)
+            row._add_artifacts(self.artifacts)
+            yield id_, row
+
     def filter_ids(self, ids_to_keep):
         """Filter metadata by IDs.
 
