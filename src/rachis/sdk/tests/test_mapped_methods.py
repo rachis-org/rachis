@@ -50,8 +50,10 @@ class SerializingExecutor(ThreadPoolExecutor):
         func, args, kwargs = unpack_apply_message(message)
 
         def execute():
-            # Round-trip results to catch cell views that work in threads
-            # but cannot be serialized back to the coordinator.
+            # A thread executor returns Python objects directly. A remote
+            # Parsl worker serializes its return value for the coordinator.
+            # Round-trip it here to check that staged view openers and
+            # provenance can cross that boundary too.
             return deserialize(serialize(func(*args, **kwargs)))
 
         return super().submit(execute, resource_specification)
