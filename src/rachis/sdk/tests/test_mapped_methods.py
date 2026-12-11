@@ -59,6 +59,16 @@ class SerializingExecutor(ThreadPoolExecutor):
         return super().submit(execute, resource_specification)
 
 
+class ObservedParallelContext(ParallelContext):
+    @classmethod
+    @contextmanager
+    def observe(cls, config, wrapper):
+        # Child contexts and serialized frames look up the hook on this class.
+        with (patch.object(cls, 'inner_apply_wrappers', (wrapper,)),
+              ParallelConfig(config), cls() as ctx):
+            yield ctx
+
+
 @pytest.mark.parametrize('capture_type', [CaptureHolder, CaptureHolder[int]])
 def test_mapped_method_rejects_capture_holder_parameters(capture_type):
     def capture_seed(
@@ -577,7 +587,6 @@ def test_parsl_streams_cells_through_the_dag(through_pipeline):
     downstream_committed = Event()
     order = []
     invocations = []
-    inner_apply = MappedMethod._inner_apply
 
     def retain_samples(ctx, data):
         filter_samples = ctx.get_action('dummy_plugin', 'filter_samples')
@@ -611,14 +620,15 @@ def test_parsl_streams_cells_through_the_dag(through_pipeline):
         order.append('third-stage s1')
         downstream_committed.set()
 
-    def observe_cell(self, frame):
-        coord = frame.coordinate
-        if frame.action.id == 'filter_samples' and coord.sample == 's3':
+    @contextmanager
+    def observe_cell(frame):
+        if (frame.action.id == 'filter_samples'
+                and frame.coordinate.sample == 's3'):
             # Hold s3 at the producer until the third stage finishes s1.
             assert downstream_committed.wait(timeout=10), (
                 'downstream s1 waited for producer s3')
             order.append('producer s3')
-        return inner_apply(self, frame)
+        yield
 
     with patch.dict(plugin.pipelines), TemporaryDirectory() as run_dir:
         plugin.pipelines.register_function(
@@ -634,9 +644,8 @@ def test_parsl_streams_cells_through_the_dag(through_pipeline):
               patch.object(MappedMethod, 'inner_bind_wrappers',
                            (observe_invocation,
                             *MappedMethod.inner_bind_wrappers)),
-              patch.object(MappedMethod, '_inner_apply', observe_cell),
-              ParallelConfig(config)):
-            result = pipeline.parallel(data).output
+              ObservedParallelContext.observe(config, observe_cell) as ctx):
+            result = ctx.get_action('dummy_plugin', pipeline.id)(data).output
 
     assert order == ['third-stage s1', 'producer s3']
     assert invocations == [
@@ -649,22 +658,21 @@ def test_two_mapped_producers_supply_a_cell_before_either_artifact(tmp_path):
     right_data = Artifact.import_data(Mapping, {'s1': '10', 's2': '20'})
     release_right = Event()
     release_other_cells = Event()
-    inner_apply = MappedMethod._inner_apply
 
-    def hold_producer_cells(self, frame):
-        if self.id == 'increment_samples':
+    @contextmanager
+    def hold_producer_cells(frame):
+        if frame.action.id == 'increment_samples':
             if frame.coordinate.sample == 's2':
                 assert release_other_cells.wait(timeout=10)
             elif frame.bound_arguments['amount'] == 2:
                 assert release_right.wait(timeout=10)
-        return inner_apply(self, frame)
+        yield
 
     config = Config(
         executors=[SerializingExecutor(label='default', max_threads=4)],
         run_dir=str(tmp_path),
     )
-    with (patch.object(MappedMethod, '_inner_apply', hold_producer_cells),
-          ParallelConfig(config), ParallelContext() as ctx):
+    with ObservedParallelContext.observe(config, hold_producer_cells) as ctx:
         try:
             increment = ctx.get_action('dummy_plugin', 'increment_samples')
             add = ctx.get_action('dummy_plugin', 'add_samples')
@@ -696,7 +704,6 @@ def test_pending_optional_broadcast_streams_before_producer_finishes():
     plugin = get_dummy_plugin()
     downstream_committed = Event()
     order = []
-    inner_apply = MappedMethod._inner_apply
 
     def broadcast_offset(
         offset: Annotated[str | None, ForEach['sample':'student':'optional']],
@@ -724,13 +731,14 @@ def test_pending_optional_broadcast_streams_before_producer_finishes():
                 cell = cells[Coord(student='s1', assignment=assignment)]
                 cell.future.add_done_callback(mark_committed)
 
-    def observe_cell(self, frame):
+    @contextmanager
+    def observe_cell(frame):
         if (frame.action.id == 'filter_samples'
                 and frame.coordinate.sample == 's2'):
             assert downstream_committed.wait(timeout=10), (
                 'broadcast consumers waited for producer s2')
             order.append('producer s2')
-        return inner_apply(self, frame)
+        yield
 
     with (patch.dict(plugin.methods), patch.dict(plugin.pipelines),
           TemporaryDirectory() as run_dir):
@@ -756,10 +764,9 @@ def test_pending_optional_broadcast_streams_before_producer_finishes():
         with (patch.object(MappedMethod, 'inner_bind_wrappers',
                            (observe_invocation,
                             *MappedMethod.inner_bind_wrappers)),
-              patch.object(MappedMethod, '_inner_apply', observe_cell),
-              ParallelConfig(config)):
-            result = plugin.pipelines['broadcast_pipeline'].parallel(
-                offsets, scores).output
+              ObservedParallelContext.observe(config, observe_cell) as ctx):
+            broadcast = ctx.get_action('dummy_plugin', 'broadcast_pipeline')
+            result = broadcast(offsets, scores).output
 
     assert order == ['consumer s1', 'consumer s1', 'producer s2']
     assert result.view(dict) == {'s1/a1': '14', 's1/a2': '15', 's2/a1': '6'}
@@ -771,7 +778,6 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
 ):
     producer_can_finish = Event()
     attempts = {}
-    inner_apply = MappedMethod._inner_apply
     plugin = get_dummy_plugin()
     data = Artifact.import_data('AssignmentScores', {
         's1/a1': '4', 's1/a2': '5', 's2/a1': '7',
@@ -785,17 +791,18 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
     def copy_scores_pipeline(ctx, data):
         return ctx.get_action('dummy_plugin', 'copy_scores')(data).output
 
-    def observe_cell(self, frame):
-        if self.id == 'copy_scores' and frame.coordinate.student == 's2':
+    @contextmanager
+    def observe_cell(frame):
+        action = frame.action.id
+        if action == 'copy_scores' and frame.coordinate.student == 's2':
             assert producer_can_finish.wait(timeout=10)
-        if self.id == 'sum_scores':
+        if action == 'sum_scores':
             assert frame.output_coordinates['totals'] == Coord(
                 sample=frame.coordinate.student)
-        views = inner_apply(self, frame)
-        if self.id == 'copy_scores':
+        yield
+        if action == 'copy_scores':
             staged, = frame.staging_paths.values()
             attempts[frame.coordinate] = staged.parent
-        return views
 
     config = Config(
         executors=[SerializingExecutor(label='default', max_threads=3)],
@@ -812,8 +819,7 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
             parameters={}, outputs={'output': AssignmentScores},
             name='Copy scores in a pipeline', description='',
         )
-        with (patch.object(MappedMethod, '_inner_apply', observe_cell),
-              ParallelConfig(config), ParallelContext(None) as ctx):
+        with ObservedParallelContext.observe(config, observe_cell) as ctx:
             name = ('copy_scores_pipeline' if through_pipeline
                     else 'copy_scores')
             scores = ctx.get_action('dummy_plugin', name)(data).output
@@ -1060,30 +1066,30 @@ def test_parallel_root_cleans_up_mapped_work_after_pipeline_error(tmp_path):
     pipeline = get_dummy_plugin().pipelines['mapped_sample_pipeline']
     data = Artifact.import_data('Mapping', {'s1': '4', 's2': '5'})
     attempts = []
-    inner_apply = MappedMethod._inner_apply
 
     def fail_after_dispatch(ctx, data):
         ctx.get_action('dummy_plugin', 'filter_samples')(data)
         raise ValueError('pipeline failed after dispatch')
 
-    def observe_attempt(self, frame):
-        views = inner_apply(self, frame)
-        assert all(path.is_file() for path in frame.staging_paths.values())
-        attempts.extend(path.parent for path in frame.staging_paths.values())
-        return views
+    @contextmanager
+    def observe_attempt(frame):
+        yield
+        if frame.action.id == 'filter_samples':
+            for path in frame.staging_paths.values():
+                assert path.parent.is_dir()
+                attempts.append(path.parent)
 
     config = Config(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path),
     )
     with (patch.object(pipeline, '_callable', fail_after_dispatch),
-          patch.object(MappedMethod, '_inner_apply', observe_attempt),
-          ParallelConfig(config)):
-        with pytest.raises(ValueError, match='pipeline failed after dispatch'):
-            pipeline.parallel(data)
+          pytest.raises(ValueError, match='pipeline failed after dispatch'),
+          ObservedParallelContext.observe(config, observe_attempt) as ctx):
+        ctx.get_action('dummy_plugin', pipeline.id)(data)
 
-        assert len(attempts) == 4
-        assert all(not path.exists() for path in attempts)
+    assert len(attempts) == 4
+    assert all(not path.exists() for path in attempts)
 
 
 def test_range_alignment_excludes_failed_cells_before_dispatch(tmp_path):
@@ -1146,23 +1152,26 @@ def test_partial_cell_submission_drains_worker_before_workspace_cleanup(
     release_worker = Event()
     submitted = []
     completed = []
-    inner_apply = MappedMethod._inner_apply
 
     def fail_second_submission(frame, executor):
         if submitted:
             raise ValueError('second cell failed to submit')
         path, = frame.staging_paths.values()
         submitted.append(path.parent)
-        return _submit_app(frame, executor)
 
-    def finish_after_submission_fails(self, frame):
-        views = inner_apply(self, frame)
+        def observe_staged_output(outcomes):
+            assert path.is_file()
+            assert set(path.parent.glob('*.blob')) == {path}
+            completed.append(path.parent)
+            return outcomes[0]
+
+        job = _submit_app(frame, executor)
+        return after_all((job,), observe_staged_output)
+
+    @contextmanager
+    def finish_after_submission_fails(frame):
+        yield
         assert release_worker.wait(timeout=5)
-        path, = frame.staging_paths.values()
-        assert path.is_file()
-        assert set(path.parent.glob('*.blob')) == {path}
-        completed.append(path.parent)
-        return views
 
     config = Config(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
@@ -1170,23 +1179,21 @@ def test_partial_cell_submission_drains_worker_before_workspace_cleanup(
     )
     with (patch('rachis.sdk.context.parallel._submit_app',
                 fail_second_submission),
-          patch.object(MappedMethod, '_inner_apply',
-                       finish_after_submission_fails),
-          ParallelConfig(config)):
-        with (pytest.raises(ValueError, match='second cell failed to submit'),
-              ParallelContext(None) as ctx):
-            output = ctx.get_action('dummy_plugin', 'increment_samples')(
-                data, 1).output
-            try:
-                _, cells, _ = output._coordinate_index.result(timeout=5)
-                for sample in ('s2', 's3'):
-                    with pytest.raises(ValueError, match='failed to submit'):
-                        cells[Coord(sample=sample)].future.result(timeout=5)
-                assert not cells[Coord(sample='s1')].future.done()
-                assert not output._future_.done()
-                assert submitted[0].is_dir()
-            finally:
-                release_worker.set()
+          pytest.raises(ValueError, match='second cell failed to submit'),
+          ObservedParallelContext.observe(
+              config, finish_after_submission_fails) as ctx):
+        output = ctx.get_action('dummy_plugin', 'increment_samples')(
+            data, 1).output
+        try:
+            _, cells, _ = output._coordinate_index.result(timeout=5)
+            for sample in ('s2', 's3'):
+                with pytest.raises(ValueError, match='failed to submit'):
+                    cells[Coord(sample=sample)].future.result(timeout=5)
+            assert not cells[Coord(sample='s1')].future.done()
+            assert not output._future_.done()
+            assert submitted[0].is_dir()
+        finally:
+            release_worker.set()
 
     assert completed == submitted
     directory, = submitted
@@ -1211,25 +1218,16 @@ def test_parallel_proxy_surfaces_mapped_finalization_error(tmp_path):
 def test_cell_app_failure_invalidates_artifacts_after_another_cell(tmp_path):
     data = Artifact.import_data('Mapping', {'s1': '4', 's2': '5'})
     failure = 'producer app failed'
-    producer_committed = Event()
-    consumer_committed = Event()
+    producer_staged = Future()
     producer_exit = Future()
-    inner_apply = MappedMethod._inner_apply
 
     def hold_producer_cell_open(frame, executor):
         job = _submit_app(frame, executor)
         if (frame.action.id == 'filter_samples'
                 and frame.coordinate.sample == 's2'):
+            after_all((job,), lambda _: None, into=producer_staged)
             return after_all((job, producer_exit), lambda values: values[0])
         return job
-
-    def observe_consumer(self, frame):
-        outcome = inner_apply(self, frame)
-        if self.id == 'filter_samples' and frame.coordinate.sample == 's2':
-            producer_committed.set()
-        if self.id == 'increment_samples' and frame.coordinate.sample == 's1':
-            consumer_committed.set()
-        return outcome
 
     config = Config(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
@@ -1237,7 +1235,6 @@ def test_cell_app_failure_invalidates_artifacts_after_another_cell(tmp_path):
     )
     with (patch('rachis.sdk.context.parallel._submit_app',
                 hold_producer_cell_open),
-          patch.object(MappedMethod, '_inner_apply', observe_consumer),
           ParallelConfig(config)):
         with (pytest.raises(RuntimeError, match=failure),
               ParallelContext(None) as ctx):
@@ -1246,8 +1243,10 @@ def test_cell_app_failure_invalidates_artifacts_after_another_cell(tmp_path):
             consumer = ctx.get_action('dummy_plugin', 'increment_samples')(
                 producer, 1).output
             try:
-                assert producer_committed.wait(timeout=5)
-                assert consumer_committed.wait(timeout=5)
+                producer_staged.result(timeout=5)
+                _, consumer_cells, _ = consumer._coordinate_index.result(
+                    timeout=5)
+                consumer_cells[Coord(sample='s1')].future.result(timeout=5)
                 _, cells, _ = producer._coordinate_index.result(timeout=5)
                 assert not cells[Coord(sample='s2')].future.done()
             finally:
