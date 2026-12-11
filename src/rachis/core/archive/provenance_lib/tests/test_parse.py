@@ -313,9 +313,11 @@ class ProvDAGTests(unittest.TestCase):
                 with open(
                         int_seq1._archiver.path / 'data' / 'tamper.txt', 'w'):
                     pass
-                with open(int_seq1._archiver.path / 'provenance' /
-                          'citations.bib', 'w') as fh:
-                    fh.write('999\n')
+                citations = int_seq1._archiver.provenance_dir / 'citations.bib'
+                # The cache can hard-link files to the original artifact.
+                # Unlink first so rewriting citations only affects this copy.
+                citations.unlink()
+                citations.write_text('999\n')
 
                 expected = (
                     '(?s)'

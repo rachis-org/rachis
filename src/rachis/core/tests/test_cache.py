@@ -19,6 +19,7 @@ import platform
 import tempfile
 import unittest
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import dill
 import pytest
@@ -663,13 +664,17 @@ class TestCache(unittest.TestCase):
             self.assertTrue(user_expected.issubset(user_observed))
 
     def test_inconsistent_cache(self):
-        cache = Cache()
-        (cache.path / 'VERSION').unlink()
+        # Recovery clears this cache, including any other process's staging
+        # directories. Exercise it with a private default cache.
+        with patch.object(tempfile, 'tempdir', self.test_dir.name):
+            cache = Cache()
+            (cache.path / 'VERSION').unlink()
 
-        del cache
+            with self.assertWarnsRegex(UserWarning,
+                                       "in an inconsistent state"):
+                cache = Cache()
 
-        with self.assertWarnsRegex(UserWarning, "in an inconsistent state"):
-            Cache()
+            self.assertTrue(Cache.is_cache(cache.path))
 
     def test_output_collection_provenance(self):
         """ This is really a prov test, but it's here because the
