@@ -37,7 +37,7 @@ from rachis.plugin.plugin import TransformerRecord
 from rachis.sdk import MappedMethod, PluginManager, Results
 from rachis.sdk.action import FramePhase
 from rachis.sdk.context import Context, ParallelContext
-from rachis.sdk.context.parallel import _submit_batch
+from rachis.sdk.context.parallel import _submit_app
 from rachis.sdk.futures import after_all, as_future
 from rachis.sdk.mapped import ProxyCell, coordinate_index
 from rachis.sdk.parallel_config import ParallelConfig
@@ -50,6 +50,8 @@ class SerializingExecutor(ThreadPoolExecutor):
         func, args, kwargs = unpack_apply_message(message)
 
         def execute():
+            # Round-trip results to catch cell views that work in threads
+            # but cannot be serialized back to the coordinator.
             return deserialize(serialize(func(*args, **kwargs)))
 
         return super().submit(execute, resource_specification)
@@ -566,10 +568,7 @@ def test_cell_workspace_is_removed_when_evaluation_fails():
 
 
 @pytest.mark.parametrize('through_pipeline', [False, True])
-@pytest.mark.parametrize('batch_size', [1, 2])
-def test_parsl_resolves_a_coordinate_through_the_dag_before_other_batches(
-    through_pipeline, batch_size,
-):
+def test_parsl_streams_cells_through_the_dag(through_pipeline):
     plugin = get_dummy_plugin()
     pipeline = plugin.pipelines['mapped_sample_pipeline']
     data = Artifact.import_data('Mapping', {'s1': '4', 's2': '-5', 's3': '8'})
@@ -610,21 +609,12 @@ def test_parsl_resolves_a_coordinate_through_the_dag_before_other_batches(
         order.append('third-stage s1')
         downstream_committed.set()
 
-    def batches(ctx, cells):
-        if ctx.action_obj.id == 'filter_samples':
-            coords = sorted(cells, key=lambda coord: coord.sample)
-            for start in range(0, len(coords), batch_size):
-                yield coords[start:start + batch_size]
-        else:
-            for cell in cells:
-                yield (cell,)
-
     def observe_cell(self, frame):
         coord = frame.coordinate
         if frame.action.id == 'filter_samples' and coord.sample == 's3':
-            # Hold a later producer batch until the third stage finishes s1.
+            # Hold s3 at the producer until the third stage finishes s1.
             assert downstream_committed.wait(timeout=10), (
-                'downstream s1 waited for another producer batch')
+                'downstream s1 waited for producer s3')
             order.append('producer s3')
         return inner_apply(self, frame)
 
@@ -639,7 +629,6 @@ def test_parsl_resolves_a_coordinate_through_the_dag_before_other_batches(
             run_dir=run_dir,
         )
         with (patch.object(pipeline, '_callable', increment_retained),
-              patch.object(ParallelContext, '_batches', batches),
               patch.object(MappedMethod, 'inner_bind_wrappers',
                            (observe_invocation,
                             *MappedMethod.inner_bind_wrappers)),
@@ -737,7 +726,7 @@ def test_pending_optional_broadcast_streams_before_producer_finishes():
         if (frame.action.id == 'filter_samples'
                 and frame.coordinate.sample == 's2'):
             assert downstream_committed.wait(timeout=10), (
-                'broadcast consumers waited for another producer batch')
+                'broadcast consumers waited for producer s2')
             order.append('producer s2')
         return inner_apply(self, frame)
 
@@ -794,14 +783,6 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
     def copy_scores_pipeline(ctx, data):
         return ctx.get_action('dummy_plugin', 'copy_scores')(data).output
 
-    def batches(ctx, cells):
-        if ctx.action_obj.id == 'copy_scores':
-            for student in ('s1', 's2'):
-                yield tuple(
-                    coord for coord in cells if coord.student == student)
-        else:
-            yield from ((coord,) for coord in cells)
-
     def observe_cell(self, frame):
         if self.id == 'copy_scores' and frame.coordinate.student == 's2':
             assert producer_can_finish.wait(timeout=10)
@@ -829,8 +810,7 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
             parameters={}, outputs={'output': AssignmentScores},
             name='Copy scores in a pipeline', description='',
         )
-        with (patch.object(ParallelContext, '_batches', batches),
-              patch.object(MappedMethod, '_inner_apply', observe_cell),
+        with (patch.object(MappedMethod, '_inner_apply', observe_cell),
               ParallelConfig(config), ParallelContext(None) as ctx):
             name = ('copy_scores_pipeline' if through_pipeline
                     else 'copy_scores')
@@ -1157,7 +1137,7 @@ def test_range_alignment_excludes_failed_cells_before_dispatch(tmp_path):
     assert observed == [('4', 'yes')]
 
 
-def test_partial_batch_submission_drains_worker_before_workspace_cleanup(
+def test_partial_cell_submission_drains_worker_before_workspace_cleanup(
     tmp_path,
 ):
     data = Artifact.import_data('Mapping', {'s1': '4', 's2': '5', 's3': '6'})
@@ -1166,13 +1146,12 @@ def test_partial_batch_submission_drains_worker_before_workspace_cleanup(
     completed = []
     inner_apply = MappedMethod._inner_apply
 
-    def fail_second_submission(cells, executor):
+    def fail_second_submission(frame, executor):
         if submitted:
-            raise ValueError('second batch failed to submit')
-        cells = tuple(cells)
-        path, = cells[0].staging_paths.values()
+            raise ValueError('second cell failed to submit')
+        path, = frame.staging_paths.values()
         submitted.append(path.parent)
-        return _submit_batch(cells, executor)
+        return _submit_app(frame, executor)
 
     def finish_after_submission_fails(self, frame):
         views = inner_apply(self, frame)
@@ -1187,12 +1166,12 @@ def test_partial_batch_submission_drains_worker_before_workspace_cleanup(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path),
     )
-    with (patch('rachis.sdk.context.parallel._submit_batch',
+    with (patch('rachis.sdk.context.parallel._submit_app',
                 fail_second_submission),
           patch.object(MappedMethod, '_inner_apply',
                        finish_after_submission_fails),
           ParallelConfig(config)):
-        with (pytest.raises(ValueError, match='second batch failed to submit'),
+        with (pytest.raises(ValueError, match='second cell failed to submit'),
               ParallelContext(None) as ctx):
             output = ctx.get_action('dummy_plugin', 'increment_samples')(
                 data, 1).output
@@ -1227,19 +1206,19 @@ def test_parallel_proxy_surfaces_mapped_finalization_error(tmp_path):
             result.retained.result()
 
 
-def test_batch_failure_invalidates_artifacts_after_another_batch(tmp_path):
+def test_cell_app_failure_invalidates_artifacts_after_another_cell(tmp_path):
     data = Artifact.import_data('Mapping', {'s1': '4', 's2': '5'})
+    failure = 'producer app failed'
     producer_committed = Event()
     consumer_committed = Event()
-    batch_exit = Future()
+    producer_exit = Future()
     inner_apply = MappedMethod._inner_apply
 
-    def hold_producer_batch_open(cells, executor):
-        cells = tuple(cells)
-        job = _submit_batch(cells, executor)
-        if (cells[0].action.id == 'filter_samples'
-                and cells[0].coordinate.sample == 's2'):
-            return after_all((job, batch_exit), lambda values: values[0])
+    def hold_producer_cell_open(frame, executor):
+        job = _submit_app(frame, executor)
+        if (frame.action.id == 'filter_samples'
+                and frame.coordinate.sample == 's2'):
+            return after_all((job, producer_exit), lambda values: values[0])
         return job
 
     def observe_consumer(self, frame):
@@ -1254,11 +1233,11 @@ def test_batch_failure_invalidates_artifacts_after_another_batch(tmp_path):
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path),
     )
-    with (patch('rachis.sdk.context.parallel._submit_batch',
-                hold_producer_batch_open),
+    with (patch('rachis.sdk.context.parallel._submit_app',
+                hold_producer_cell_open),
           patch.object(MappedMethod, '_inner_apply', observe_consumer),
           ParallelConfig(config)):
-        with (pytest.raises(RuntimeError, match='producer batch failed'),
+        with (pytest.raises(RuntimeError, match=failure),
               ParallelContext(None) as ctx):
             producer = ctx.get_action('dummy_plugin', 'filter_samples')(
                 data).all_samples
@@ -1270,25 +1249,21 @@ def test_batch_failure_invalidates_artifacts_after_another_batch(tmp_path):
                 _, cells, _ = producer._coordinate_index.result(timeout=5)
                 assert not cells[Coord(sample='s2')].future.done()
             finally:
-                batch_exit.set_exception(RuntimeError('producer batch failed'))
+                producer_exit.set_exception(RuntimeError(failure))
 
         for output in (producer, consumer):
-            with pytest.raises(RuntimeError, match='producer batch failed'):
+            with pytest.raises(RuntimeError, match=failure):
                 output.result()
 
 
-def test_batch_continues_after_a_cell_fails(tmp_path):
+def test_cell_failure_does_not_prevent_other_cells_from_succeeding(tmp_path):
     data = Artifact.import_data('Mapping', {'s1': 'invalid', 's2': '4'})
-
-    def one_batch(ctx, cells):
-        yield tuple(cells)
 
     config = Config(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path),
     )
-    with (patch.object(ParallelContext, '_batches', one_batch),
-          ParallelConfig(config)):
+    with ParallelConfig(config):
         failure = 'Mapped cell.*s1.*failed'
         with (pytest.raises(RuntimeError, match=failure),
               ParallelContext(None) as ctx):

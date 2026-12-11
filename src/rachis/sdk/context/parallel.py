@@ -74,36 +74,6 @@ def _submit_app(frame, executor):
     return python_app(executors=[executor])(worker)(frame, inputs=futures)
 
 
-def _submit_batch(cells, executor):
-    futures = []
-    frames = tuple(cells)
-    for frame in frames:
-        frame.bound_arguments = _map_arguments(frame, futures)
-
-    def worker(frames, inputs=()):
-        outcomes = {}
-        with frames[0].ctx.cache:
-            for frame in frames:
-                frame.bound_arguments = _unmap_arguments(frame, inputs)
-                try:
-                    outcome = frame()
-                except Exception as error:
-                    outcome = error
-                outcomes[frame.coordinate] = outcome
-        return outcomes
-
-    frames[0].action._set_wrapper_name(worker, frames[0].action.id)
-    return python_app(executors=[executor])(worker)(frames, inputs=futures)
-
-
-def _batch_cell(results, coordinate):
-    outcomes, = results
-    outcome = outcomes[coordinate]
-    if isinstance(outcome, Exception):
-        raise outcome
-    return outcome
-
-
 def _join_exception(job):
     error = job.exception()
     if isinstance(error, JoinError):
@@ -224,30 +194,15 @@ class ParallelContext(Context):
     def _dispatch_cells_(self, cells):
         if not cells:
             return {}
-        batches = tuple(tuple(batch) for batch in self._batches(cells))
-        scheduled = [coord for batch in batches for coord in batch]
-        if len(scheduled) != len(cells) or set(scheduled) != cells.keys():
-            raise ValueError('Batches must partition the planned cells')
-        futures = {coord: Future() for coord in cells}
         executor = self._get_executor(next(iter(cells.values())).action)
-        submitted = set()
-        for batch in batches:
-            if not batch:
-                continue
+        futures = {}
+        for coord, frame in cells.items():
             try:
-                job = _submit_batch(
-                    (cells[coord] for coord in batch),
-                    executor)
+                futures[coord] = _submit_app(frame, executor)
             except BaseException as error:
-                for coord in cells.keys() - submitted:
-                    futures[coord].set_exception(error)
+                for pending in cells:
+                    if pending not in futures:
+                        future = futures[pending] = Future()
+                        future.set_exception(error)
                 break
-            for coord in batch:
-                after_all((job,), lambda values, coord=coord:
-                          _batch_cell(values, coord), into=futures[coord])
-            submitted.update(batch)
         return futures
-
-    def _batches(self, cells):
-        for coord in cells:
-            yield (coord,)
