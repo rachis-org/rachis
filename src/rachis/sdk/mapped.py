@@ -42,7 +42,7 @@ from rachis.sdk.action import (
 from rachis.sdk.plugin_manager import PluginManager
 from rachis.sdk.futures import after_all, after_settled, join, result_as_future
 from rachis.sdk.proxy import ProxyArtifact
-from rachis.sdk.recycle import OutputPublisher, _bind_invocation
+from rachis.sdk.recycle import OutputPublisher, recycle_lookup_wrapper
 from rachis.sdk.result import Artifact
 from rachis.sdk.results import Results
 
@@ -585,30 +585,6 @@ def mapped_cells_wrapper(frame):
     frame.results = Results(frame.output_types, outputs)
 
 
-@contextmanager
-def mapped_reservation_wrapper(frame):
-    """Own this invocation for the lifetime of its mapped binding."""
-    frame.invocation = _bind_invocation(frame, resolve=True)
-    invocation = frame.invocation
-    frame.lease = None
-    if invocation is None:
-        yield
-        return
-
-    frame.lease = lease = invocation.lease()
-    try:
-        frame.results = invocation.lookup()
-        if frame.results is None:
-            invocation.begin(frame, lease)
-        yield
-    except BaseException:
-        lease.release()
-        raise
-    else:
-        after_settled(Results._futures(frame.results),
-                      lambda _: lease.release())
-
-
 class MappedMethod(Method):
     """Bind a map, dispatch its cells, and gather their exterior outputs."""
 
@@ -617,7 +593,7 @@ class MappedMethod(Method):
     _first_inner_phase = FramePhase.INNER_BIND
     inner_bind_wrappers = (
         mapped_workspace_wrapper,
-        mapped_reservation_wrapper,
+        recycle_lookup_wrapper,
         mapped_cells_wrapper,
     )
     inner_apply_wrappers = (

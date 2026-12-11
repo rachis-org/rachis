@@ -413,7 +413,10 @@ class Action:
         bind_signature_wrapper,
         recycle_lookup_wrapper,
     )
-    inner_apply_wrappers = (prepare_callable_arguments_wrapper,)
+    inner_apply_wrappers = (
+        recycle_lookup_wrapper,
+        prepare_callable_arguments_wrapper,
+    )
 
     __call__ = LateBindingAttribute('_dynamic_call')
     asynchronous = LateBindingAttribute('_dynamic_async')
@@ -592,6 +595,8 @@ class Action:
         with ExitStack() as stack:
             for wrapper in wrappers:
                 stack.enter_context(wrapper(frame))
+                if frame.results is not None:
+                    return frame.results
             frame.results = self._callable(**frame.transformed_arguments)
         return frame.results
 
