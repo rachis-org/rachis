@@ -88,6 +88,14 @@ class TestDuplicate(unittest.TestCase):
         with open(self.dst1) as fh:
             self.assertEqual(fh.read(), SECRET)
 
+    @mock.patch('rachis.util.os.link', side_effect=OSError(errno.EMLINK, ''))
+    def test_hard_link_limit(self, mocked_link):
+        util.duplicate(self.src, self.dst1)
+
+        mocked_link.assert_called_once_with(self.src, self.dst1)
+        with open(self.dst1) as fh:
+            self.assertEqual(fh.read(), SECRET)
+
     @mock.patch('rachis.util.os.link', side_effect=EXDEV)
     def test_cross_device_src_not_exists(self, mocked_link):
         with self.assertRaisesRegex(FileNotFoundError, self.missing):
