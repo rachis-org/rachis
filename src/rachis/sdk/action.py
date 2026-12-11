@@ -10,6 +10,7 @@ import copy
 import inspect
 import tempfile
 import textwrap
+from concurrent.futures import Future
 from contextlib import contextmanager, ExitStack
 from enum import Enum
 from itertools import chain
@@ -26,7 +27,7 @@ from rachis.sdk.iresult import IResult
 from rachis.sdk.proxy import (
     ProxyResult, ProxyResultCollection, contains_proxy, output_proxy,
 )
-from rachis.sdk.recycle import recycle_lookup_wrapper
+from rachis.sdk.recycle import OutputPublisher, recycle_lookup_wrapper
 from rachis.sdk.result import Artifact, ResultCollection, ChecksumCache
 from rachis.sdk.results import Results
 import rachis.core.type as qtype
@@ -67,6 +68,10 @@ class Frame:
         self.provenance = None
         self.ready_provenance = None
         self.coordinate_indexes = None
+        self.output_uuids = {}
+        self.execution_uuid = None
+        self.execution_attempt = None
+        self.publication_claim = None
 
     def __call__(self):
         phase = self.next_phase
@@ -141,6 +146,9 @@ def provenance_wrapper(frame):
     action = frame.action
     provenance = frame.provenance = action._ProvCaptureCls(
         action.type, action.plugin_id, action.id, frame.ctx.execution_metadata)
+    if frame.execution_uuid is not None:
+        provenance.uuid = frame.execution_uuid
+        provenance.attempt = frame.execution_attempt
     inputs = {}
     for name in action.signature.inputs:
         value = frame.transformed_arguments[name]
@@ -226,8 +234,23 @@ def method_output_wrapper(frame):
     yield
     views = checked_return_values(frame.results, len(frame.output_types))
     provenance = frame.ready_provenance.result()
+    publisher = OutputPublisher(frame)
+
+    def create_artifact(name, spec, view):
+        qiime_type = spec.qiime_type
+        if qtype.is_collection_type(qiime_type):
+            qiime_type = qiime_type.fields[0]
+
+        def write(**options):
+            artifact = Artifact._from_view(
+                qiime_type, view, spec.view_type, provenance.fork(name),
+                **options)
+            return frame.ctx.add_reference(artifact)
+
+        return publisher.write(name, write)
+
     outputs = frame.action.signature.coerce_given_outputs(
-        views, frame.output_types, frame.ctx, provenance.fork)
+        views, frame.output_types, create_artifact, publisher.record_empty)
     frame.results = Results(frame.output_types, outputs)
 
 
@@ -242,10 +265,13 @@ def visualization_wrapper(frame):
                 "Received %r as a return value."
                 % (frame.action, frame.results))
         provenance = frame.ready_provenance.result()
-        visualization = rachis.sdk.Visualization._from_data_dir(
-            temp_dir, provenance.fork('visualization'))
-        frame.results = Results(
-            frame.output_types, (frame.ctx.add_reference(visualization),))
+        def write(**options):
+            visualization = rachis.sdk.Visualization._from_data_dir(
+                temp_dir, provenance.fork('visualization'), **options)
+            return frame.ctx.add_reference(visualization)
+
+        output = OutputPublisher(frame).write('visualization', write)
+        frame.results = Results(frame.output_types, (output,))
 
 
 def _validate_pipeline_output(output):
@@ -273,22 +299,28 @@ def _intersect_pipeline_output_type(expected, output_type, output_name):
         % (output_name, expected, output_type))
 
 
-def _alias_pipeline_output(name, qiime_type, output, provenance, ctx):
+def _alias_pipeline_output(name, qiime_type, output, provenance, ctx,
+                           publisher):
     if qiime_type.name == 'Collection':
         aliased = ResultCollection()
         size = len(output)
+        if not size:
+            publisher.record_empty(name)
         for idx, (key, value) in enumerate(output.items()):
             member = create_collection_name(name=name, key=key,
                                             idx=idx, size=size)
             refined_type = _intersect_pipeline_output_type(
                 qiime_type.fields[0], value.type,
                 "%r member %r" % (name, key))
-            aliased[str(key)] = value._alias(
-                member, provenance, ctx, refined_type)
+            aliased[str(key)] = publisher.write(
+                member, lambda **options: value._alias(
+                    member, provenance, ctx, refined_type, **options))
         return aliased
     refined_type = _intersect_pipeline_output_type(
         qiime_type, output.type, repr(name))
-    return output._alias(name, provenance, ctx, refined_type)
+    return publisher.write(
+        name, lambda **options: output._alias(
+            name, provenance, ctx, refined_type, **options))
 
 
 @contextmanager
@@ -305,13 +337,18 @@ def pipeline_alias_wrapper(frame):
     yield
 
     ctx = frame.ctx
+    publisher = OutputPublisher(frame)
     proxies = {}
     for output, (name, spec) in zip(frame.results, frame.output_types.items()):
         qiime_type = spec.qiime_type
+        cached = publisher.lookup(name)
+        if cached is not None:
+            proxies[name] = cached
+            continue
 
         def alias(resolved, provenance, name=name, qiime_type=qiime_type):
             return _alias_pipeline_output(
-                name, qiime_type, resolved, provenance, ctx)
+                name, qiime_type, resolved, provenance, ctx, publisher)
 
         future = join((result_as_future(output), frame.ready_provenance),
                       alias, ctx=ctx)
@@ -376,7 +413,10 @@ class Action:
         bind_signature_wrapper,
         recycle_lookup_wrapper,
     )
-    inner_apply_wrappers = (prepare_callable_arguments_wrapper,)
+    inner_apply_wrappers = (
+        recycle_lookup_wrapper,
+        prepare_callable_arguments_wrapper,
+    )
 
     __call__ = LateBindingAttribute('_dynamic_call')
     asynchronous = LateBindingAttribute('_dynamic_async')
@@ -539,6 +579,15 @@ class Action:
         self._set_wrapper_name(bound_callable, name or self.id)
         return bound_callable
 
+    def _deferred_outputs(self, frame):
+        """Create the proxies a coordinator will settle for this action."""
+        return Results(frame.output_types, (
+            output_proxy(Future(), None, spec.qiime_type,
+                         coordinate_index=Future(),
+                         reserved_uuid=frame.output_uuids.get(name))
+            for name, spec in frame.output_types.items()
+        ))
+
     def _inner_apply(self, frame):
         """Execute a prepared application in its execution Context."""
         wrappers = chain(self.inner_apply_wrappers,
@@ -546,6 +595,8 @@ class Action:
         with ExitStack() as stack:
             for wrapper in wrappers:
                 stack.enter_context(wrapper(frame))
+                if frame.results is not None:
+                    return frame.results
             frame.results = self._callable(**frame.transformed_arguments)
         return frame.results
 

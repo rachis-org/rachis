@@ -16,6 +16,8 @@ from unittest.mock import patch
 import dill
 
 from rachis.core.cache import Cache
+from rachis.core.type import HashableInvocation
+from rachis.core.util import load_action_yaml
 from rachis.core.testing.type import IntSequence1, Mapping
 from rachis.core.testing.util import get_dummy_plugin
 from rachis.sdk import Artifact, Results
@@ -121,6 +123,46 @@ class TestActionWrappers(unittest.TestCase):
         self.assertEqual(first.out.uuid, second.out.uuid)
         self.assertEqual(observed, [second, second])
 
+    def test_older_pool_outputs_require_a_new_execution(self):
+        action = self.plugin.methods['split_ints']
+        data = Artifact.import_data(IntSequence1, [1, 2, 3, 4])
+        with TemporaryDirectory() as directory:
+            cache = Cache(os.path.join(directory, 'cache'))
+            with cache:
+                legacy = action(data)
+
+            for draft in (False, True):
+                with self.subTest(legacy_reservations=draft):
+                    pool = cache.create_pool(f'recycle_{draft}')
+                    for output in legacy:
+                        pool.save(output)
+                    if draft:
+                        invocation = HashableInvocation(
+                            'dummy-plugin:split_ints', [{'ints': data}])
+                        path, identity = pool._invocation_directory(
+                            action.type, invocation, action.signature.outputs)
+                        path.mkdir(parents=True)
+                        pool._write_invocation(path / 'invocation.yaml', {
+                            'invocation': identity,
+                            'uuids': {name: str(output.uuid) for name, output
+                                      in legacy._asdict().items()},
+                        })
+
+                    with pool:
+                        call = Context().get_action('dummy_plugin', action.id)
+                        first = call(data)
+                        second = call(data)
+                        cache.garbage_collection()
+
+                    for old, fresh, recycled in zip(legacy, first, second):
+                        self.assertNotEqual(fresh.uuid, old.uuid)
+                        self.assertEqual(recycled.uuid, fresh.uuid)
+                        self.assertEqual(pool.load(str(old.uuid)).uuid,
+                                         old.uuid)
+                        execution = load_action_yaml(
+                            fresh._archiver.path)['execution']
+                        self.assertEqual(execution['attempt'], 1)
+
     def test_asynchronous_child_cache_hit_returns_a_completed_future(self):
         action = self.plugin.methods['no_input_method']
         with TemporaryDirectory() as directory:
@@ -144,6 +186,67 @@ class TestActionWrappers(unittest.TestCase):
         with patch.object(AsynchronousContext, '_dispatch_action_',
                           return_value=future):
             self.assertIs(action.asynchronous(), future)
+
+    def test_scalar_recycling_does_not_build_the_pool_index(self):
+        action = self.plugin.methods['no_input_method']
+        with TemporaryDirectory() as directory:
+            cache = Cache(os.path.join(directory, 'cache'))
+            pool = cache.create_pool('recycle')
+            with pool, patch.object(
+                pool, 'create_index',
+                side_effect=AssertionError('Indexed pool'),
+            ):
+                first = action()
+                second = action()
+        self.assertEqual(first.out.uuid, second.out.uuid)
+
+    def test_asynchronous_cache_hit_returns_a_completed_future(self):
+        action = self.plugin.methods['no_input_method']
+        with TemporaryDirectory() as directory:
+            cache = Cache(os.path.join(directory, 'cache'))
+            with cache.create_pool('recycle'):
+                cached = action()
+                with patch.object(AsynchronousContext, '_dispatch_action_',
+                                  side_effect=AssertionError('Dispatched')):
+                    future = action.asynchronous()
+
+                self.assertIsInstance(future, Future)
+                self.assertTrue(future.done())
+                self.assertEqual(future.result().out.uuid, cached.out.uuid)
+
+    def test_recycle_uses_reserved_uuid_before_artifact(self):
+        artifact = Artifact.import_data(IntSequence1, [1, 2, 3])
+        index = Future()
+        pending = PendingArtifact(
+            Future(), None, IntSequence1, coordinate_index=index,
+            reserved_uuid=artifact.uuid)
+
+        with TemporaryDirectory() as directory:
+            cache = Cache(os.path.join(directory, 'cache'))
+            with cache.create_pool('recycle'):
+                call = Context().get_action('dummy_plugin', 'split_ints')
+                cached = call(artifact)
+                recycled = call(pending)
+
+                self.assertFalse(index.done())
+                self.assertFalse(pending._future_.done())
+                self.assertEqual(recycled.left.uuid, cached.left.uuid)
+                self.assertEqual(recycled.right.uuid, cached.right.uuid)
+
+    def test_unreserved_pending_input_bypasses_recycling(self):
+        action = self.plugin.methods['split_ints']
+        pending = PendingArtifact(Future(), None, IntSequence1)
+        deferred = Results._from_future(Future(), action.signature.outputs)
+        with TemporaryDirectory() as directory:
+            cache = Cache(os.path.join(directory, 'cache'))
+            with cache.create_pool('recycle'), patch.object(
+                Context, '_dispatch_action_', return_value=deferred,
+            ) as dispatch:
+                self.assertIs(action(pending), deferred)
+
+        (frame,), _ = dispatch.call_args
+        self.assertIs(frame.bound_arguments['ints'], pending)
+        self.assertIsNone(frame.publication_claim)
 
     def test_invalid_input_raises_with_a_named_pool(self):
         with TemporaryDirectory() as directory:
