@@ -6,19 +6,21 @@
 # The full license is in the file LICENSE, distributed with this software.
 # ----------------------------------------------------------------------------
 
-from contextlib import contextmanager
-from concurrent.futures import Future, wait
-from copy import copy
+from contextlib import contextmanager, nullcontext
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from functools import partial
 from tempfile import TemporaryDirectory
 from threading import Event, current_thread
 from typing import Annotated
 from unittest.mock import patch
 
 from parsl import Config
+from parsl.dataflow.errors import DependencyError
 from parsl.executors import ThreadPoolExecutor
-from parsl.serialize import pack_apply_message, unpack_apply_message
+from parsl.serialize import (
+    deserialize, pack_apply_message, serialize, unpack_apply_message,
+)
 import pandas as pd
 import pytest
 import dill
@@ -35,9 +37,9 @@ from rachis.plugin.plugin import TransformerRecord
 from rachis.sdk import MappedMethod, PluginManager, Results
 from rachis.sdk.action import FramePhase
 from rachis.sdk.context import Context, ParallelContext
-from rachis.sdk.context.parallel import _submit_batch
+from rachis.sdk.context.parallel import _submit_app
 from rachis.sdk.futures import after_all, as_future
-from rachis.sdk.mapped import commit_attempt, coordinate_index, read_commit
+from rachis.sdk.mapped import ProxyCell, coordinate_index
 from rachis.sdk.parallel_config import ParallelConfig
 from rachis.sdk.proxy import ProxyArtifact
 
@@ -46,7 +48,25 @@ class SerializingExecutor(ThreadPoolExecutor):
     def submit(self, func, resource_specification, *args, **kwargs):
         message = pack_apply_message(func, args, kwargs)
         func, args, kwargs = unpack_apply_message(message)
-        return super().submit(func, resource_specification, *args, **kwargs)
+
+        def execute():
+            # A thread executor returns Python objects directly. A remote
+            # Parsl worker serializes its return value for the coordinator.
+            # Round-trip it here to check that staged view openers and
+            # provenance can cross that boundary too.
+            return deserialize(serialize(func(*args, **kwargs)))
+
+        return super().submit(execute, resource_specification)
+
+
+class ObservedParallelContext(ParallelContext):
+    @classmethod
+    @contextmanager
+    def observe(cls, config, wrapper):
+        # Child contexts and serialized frames look up the hook on this class.
+        with (patch.object(cls, 'inner_apply_wrappers', (wrapper,)),
+              ParallelConfig(config), cls() as ctx):
+            yield ctx
 
 
 @pytest.mark.parametrize('capture_type', [CaptureHolder, CaptureHolder[int]])
@@ -374,7 +394,7 @@ def test_cell_context_exits_before_staging_outputs():
         assert frame.next_phase is FramePhase.FINISHED
         yield
         assert frame.current_phase is FramePhase.INNER_APPLY
-        assert not (frame.workspace / 'outputs').exists()
+        assert all(not path.exists() for path in frame.staging_paths.values())
         observed.append(frame.results)
         events.append(frame.coordinate.sample)
 
@@ -434,12 +454,12 @@ def test_deferred_cells_gather_locally_and_keep_their_workspace():
         def _dispatch_action_(self, frame):
             return frame()
 
-        def _dispatch_cells_(self, cells, *, cleanup):
+        def _dispatch_cells_(self, cells):
             futures = {}
             for coord, cell in cells.items():
                 future = futures[coord] = Future()
                 pending.append((cell, future))
-            return futures, ()
+            return futures
 
     with DeferredContext() as ctx:
         with DeferredContext(method, parent=ctx) as child:
@@ -447,7 +467,9 @@ def test_deferred_cells_gather_locally_and_keep_their_workspace():
             completion, = Results._futures(result)
             try:
                 assert not completion.done()
-                directory = pending[0][0].path.parent
+                staged, = pending[0][0].staging_paths.values()
+                directory = staged.parent
+                assert directory.is_relative_to(ctx.cache.get_tmp_path())
                 assert directory.is_dir()
             finally:
                 for cell, future in reversed(pending):
@@ -463,12 +485,14 @@ def test_deferred_cells_gather_locally_and_keep_their_workspace():
 
 
 def test_serialized_cells_resume_at_evaluation():
+    def run_cell(cell):
+        worker = dill.loads(dill.dumps(cell))
+        return dill.loads(dill.dumps(worker()))
+
     class SerializingContext(Context):
-        def _dispatch_cells_(self, cells, *, cleanup):
-            return {
-                coord: as_future(dill.loads(dill.dumps(cell)))
-                for coord, cell in cells.items()
-            }, ()
+        def _dispatch_cells_(self, cells):
+            return {coord: as_future(partial(run_cell, cell))
+                    for coord, cell in cells.items()}
 
     method = get_dummy_plugin().methods['increment_samples']
     old = OldMappingDirFmt()
@@ -542,7 +566,7 @@ def test_cell_workspace_is_removed_when_evaluation_fails():
 
     @contextmanager
     def observe(frame):
-        workspaces.append(frame.workspace)
+        workspaces.extend(path.parent for path in frame.staging_paths.values())
         yield
 
     class ObservedContext(Context):
@@ -556,16 +580,13 @@ def test_cell_workspace_is_removed_when_evaluation_fails():
 
 
 @pytest.mark.parametrize('through_pipeline', [False, True])
-def test_parsl_resolves_a_coordinate_through_the_dag_before_batch_exit(
-    through_pipeline,
-):
+def test_parsl_streams_cells_through_the_dag(through_pipeline):
     plugin = get_dummy_plugin()
     pipeline = plugin.pipelines['mapped_sample_pipeline']
-    data = Artifact.import_data('Mapping', {'s1': '4', 's2': '-5'})
+    data = Artifact.import_data('Mapping', {'s1': '4', 's2': '-5', 's3': '8'})
     downstream_committed = Event()
     order = []
     invocations = []
-    inner_apply = MappedMethod._inner_apply
 
     def retain_samples(ctx, data):
         filter_samples = ctx.get_action('dummy_plugin', 'filter_samples')
@@ -599,21 +620,15 @@ def test_parsl_resolves_a_coordinate_through_the_dag_before_batch_exit(
         order.append('third-stage s1')
         downstream_committed.set()
 
-    def batches(ctx, cells):
-        if ctx.action_obj.id == 'filter_samples':
-            yield tuple(cells)
-        else:
-            for cell in cells:
-                yield (cell,)
-
-    def observe_cell(self, frame):
-        coord = frame.coordinate
-        if frame.action.id == 'filter_samples' and coord.sample == 's2':
-            # Block the producer app itself until the third stage commits s1.
+    @contextmanager
+    def observe_cell(frame):
+        if (frame.action.id == 'filter_samples'
+                and frame.coordinate.sample == 's3'):
+            # Hold s3 at the producer until the third stage finishes s1.
             assert downstream_committed.wait(timeout=10), (
-                'downstream s1 waited for the producer batch')
-            order.append('producer s2')
-        return inner_apply(self, frame)
+                'downstream s1 waited for producer s3')
+            order.append('producer s3')
+        yield
 
     with patch.dict(plugin.pipelines), TemporaryDirectory() as run_dir:
         plugin.pipelines.register_function(
@@ -626,25 +641,69 @@ def test_parsl_resolves_a_coordinate_through_the_dag_before_batch_exit(
             run_dir=run_dir,
         )
         with (patch.object(pipeline, '_callable', increment_retained),
-              patch.object(ParallelContext, '_batches', batches),
               patch.object(MappedMethod, 'inner_bind_wrappers',
                            (observe_invocation,
                             *MappedMethod.inner_bind_wrappers)),
-              patch.object(MappedMethod, '_inner_apply', observe_cell),
-              ParallelConfig(config)):
-            result = pipeline.parallel(data).output
+              ObservedParallelContext.observe(config, observe_cell) as ctx):
+            result = ctx.get_action('dummy_plugin', pipeline.id)(data).output
 
-    assert order == ['third-stage s1', 'producer s2']
+    assert order == ['third-stage s1', 'producer s3']
     assert invocations == [
         'filter_samples', 'increment_samples', 'increment_samples']
-    assert result.view(dict) == {'s1': '7', 's2': '-2'}
+    assert result.view(dict) == {'s1': '7', 's2': '-2', 's3': '11'}
 
 
-def test_pending_optional_broadcast_streams_before_producer_batch_finishes():
+def test_two_mapped_producers_supply_a_cell_before_either_artifact(tmp_path):
+    left_data = Artifact.import_data(Mapping, {'s1': '4', 's2': '5'})
+    right_data = Artifact.import_data(Mapping, {'s1': '10', 's2': '20'})
+    release_right = Event()
+    release_other_cells = Event()
+
+    @contextmanager
+    def hold_producer_cells(frame):
+        if frame.action.id == 'increment_samples':
+            if frame.coordinate.sample == 's2':
+                assert release_other_cells.wait(timeout=10)
+            elif frame.bound_arguments['amount'] == 2:
+                assert release_right.wait(timeout=10)
+        yield
+
+    config = Config(
+        executors=[SerializingExecutor(label='default', max_threads=4)],
+        run_dir=str(tmp_path),
+    )
+    with ObservedParallelContext.observe(config, hold_producer_cells) as ctx:
+        try:
+            increment = ctx.get_action('dummy_plugin', 'increment_samples')
+            add = ctx.get_action('dummy_plugin', 'add_samples')
+            left = increment(left_data, 1).output
+            right = increment(right_data, 2).output
+            output = add(left, right).output
+            sample = Coord(sample='s1')
+            _, left_cells, _ = left._coordinate_index.result(timeout=5)
+            _, right_cells, _ = right._coordinate_index.result(timeout=5)
+            _, cells, _ = output._coordinate_index.result(timeout=5)
+            left_cells[sample].future.result(timeout=5)
+            assert not right_cells[sample].future.done()
+            assert not cells[sample].future.done()
+
+            release_right.set()
+            with cells[sample].future.result(timeout=5).open() as value:
+                assert value == '17'
+            assert not cells[Coord(sample='s2')].future.done()
+            assert not left._future_.done()
+            assert not right._future_.done()
+        finally:
+            release_right.set()
+            release_other_cells.set()
+
+    assert output.view(dict) == {'s1': '17', 's2': '28'}
+
+
+def test_pending_optional_broadcast_streams_before_producer_finishes():
     plugin = get_dummy_plugin()
     downstream_committed = Event()
     order = []
-    inner_apply = MappedMethod._inner_apply
 
     def broadcast_offset(
         offset: Annotated[str | None, ForEach['sample':'student':'optional']],
@@ -672,20 +731,14 @@ def test_pending_optional_broadcast_streams_before_producer_batch_finishes():
                 cell = cells[Coord(student='s1', assignment=assignment)]
                 cell.future.add_done_callback(mark_committed)
 
-    def batches(ctx, cells):
-        if ctx.action_obj.id == 'filter_samples':
-            yield tuple(cells)
-        else:
-            for cell in cells:
-                yield (cell,)
-
-    def observe_cell(self, frame):
+    @contextmanager
+    def observe_cell(frame):
         if (frame.action.id == 'filter_samples'
                 and frame.coordinate.sample == 's2'):
             assert downstream_committed.wait(timeout=10), (
-                'broadcast consumers waited for the producer batch')
+                'broadcast consumers waited for producer s2')
             order.append('producer s2')
-        return inner_apply(self, frame)
+        yield
 
     with (patch.dict(plugin.methods), patch.dict(plugin.pipelines),
           TemporaryDirectory() as run_dir):
@@ -708,14 +761,12 @@ def test_pending_optional_broadcast_streams_before_producer_batch_finishes():
             executors=[SerializingExecutor(label='default', max_threads=3)],
             run_dir=run_dir,
         )
-        with (patch.object(ParallelContext, '_batches', batches),
-              patch.object(MappedMethod, 'inner_bind_wrappers',
+        with (patch.object(MappedMethod, 'inner_bind_wrappers',
                            (observe_invocation,
                             *MappedMethod.inner_bind_wrappers)),
-              patch.object(MappedMethod, '_inner_apply', observe_cell),
-              ParallelConfig(config)):
-            result = plugin.pipelines['broadcast_pipeline'].parallel(
-                offsets, scores).output
+              ObservedParallelContext.observe(config, observe_cell) as ctx):
+            broadcast = ctx.get_action('dummy_plugin', 'broadcast_pipeline')
+            result = broadcast(offsets, scores).output
 
     assert order == ['consumer s1', 'consumer s1', 'producer s2']
     assert result.view(dict) == {'s1/a1': '14', 's1/a2': '15', 's2/a1': '6'}
@@ -726,8 +777,7 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
     through_pipeline, tmp_path,
 ):
     producer_can_finish = Event()
-    commits = {}
-    inner_apply = MappedMethod._inner_apply
+    attempts = {}
     plugin = get_dummy_plugin()
     data = Artifact.import_data('AssignmentScores', {
         's1/a1': '4', 's1/a2': '5', 's2/a1': '7',
@@ -741,21 +791,18 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
     def copy_scores_pipeline(ctx, data):
         return ctx.get_action('dummy_plugin', 'copy_scores')(data).output
 
-    def batches(ctx, cells):
-        if ctx.action_obj.id == 'copy_scores':
-            commits.update((frame.coordinate, frame.path)
-                           for frame in cells.values())
-            yield tuple(cells)
-        else:
-            yield from ((coord,) for coord in cells)
-
-    def observe_cell(self, frame):
-        if self.id == 'copy_scores' and frame.coordinate.student == 's2':
+    @contextmanager
+    def observe_cell(frame):
+        action = frame.action.id
+        if action == 'copy_scores' and frame.coordinate.student == 's2':
             assert producer_can_finish.wait(timeout=10)
-        if self.id == 'sum_scores':
+        if action == 'sum_scores':
             assert frame.output_coordinates['totals'] == Coord(
                 sample=frame.coordinate.student)
-        return inner_apply(self, frame)
+        yield
+        if action == 'copy_scores':
+            staged, = frame.staging_paths.values()
+            attempts[frame.coordinate] = staged.parent
 
     config = Config(
         executors=[SerializingExecutor(label='default', max_threads=3)],
@@ -772,9 +819,7 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
             parameters={}, outputs={'output': AssignmentScores},
             name='Copy scores in a pipeline', description='',
         )
-        with (patch.object(ParallelContext, '_batches', batches),
-              patch.object(MappedMethod, '_inner_apply', observe_cell),
-              ParallelConfig(config), ParallelContext(None) as ctx):
+        with ObservedParallelContext.observe(config, observe_cell) as ctx:
             name = ('copy_scores_pipeline' if through_pipeline
                     else 'copy_scores')
             scores = ctx.get_action('dummy_plugin', name)(data).output
@@ -786,8 +831,11 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
                 cell = index[Coord(sample='s1')].future.result(timeout=5)
                 with cell.open() as value:
                     assert value == '10'
-                assert all(path.is_file() == (coord.student == 's1')
-                           for coord, path in commits.items())
+                assert set(attempts) == {
+                    Coord(student='s1', assignment='a1'),
+                    Coord(student='s1', assignment='a2'),
+                }
+                assert all(path.is_dir() for path in attempts.values())
                 assert not scores._future_.done()
             finally:
                 producer_can_finish.set()
@@ -795,18 +843,27 @@ def test_nested_axis_prefix_streams_after_its_own_cells(
     assert output.view(dict) == {'s1': '10', 's2': '8'}
     assert totals.totals._archiver.provenance_dir.joinpath(
         'artifacts', str(scores.uuid)).is_dir()
-    assert all(not path.parent.exists() for path in commits.values())
+    assert all(not path.exists() for path in attempts.values())
+
+
+@contextmanager
+def _pending_scores(data, publication, *,
+                    pattern=ForEach['student', 'assignment']):
+    prepared = coordinate_index(data, pattern, ctx=Context()).result()
+    cells = {
+        coord: ProxyCell(as_future(lambda view=view: view))
+        for coord, view in prepared.cells.items()
+    }
+    index = as_future(lambda: (pattern, cells, False))
+    try:
+        yield ProxyArtifact(publication, None, data.type,
+                            coordinate_index=index)
+    finally:
+        prepared.close()
 
 
 def test_filterable_prefix_uses_realized_range_before_artifact(tmp_path):
-    producer_exit = Future()
-
-    def hold_score_batches(cells, executor):
-        cells = tuple(cells)
-        job = _submit_batch(cells, executor)
-        if cells[0].action.id == 'filter_scores':
-            return after_all((job, producer_exit), lambda _: None)
-        return job
+    source_ready = Future()
 
     data = Artifact.import_data('AssignmentScores', {
         's1/a1': '4', 's1/a2': '-1', 's2/a1': '-5',
@@ -815,10 +872,10 @@ def test_filterable_prefix_uses_realized_range_before_artifact(tmp_path):
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path),
     )
-    with (patch('rachis.sdk.context.parallel._submit_batch',
-                hold_score_batches),
+    with (_pending_scores(data, source_ready) as source,
           ParallelConfig(config), ParallelContext(None) as ctx):
-        scores = ctx.get_action('dummy_plugin', 'filter_scores')(data).retained
+        scores = ctx.get_action('dummy_plugin', 'filter_scores')(
+            source).retained
         try:
             sum_scores = ctx.get_action('dummy_plugin', 'sum_scores')
             totals = sum_scores(scores).totals
@@ -830,7 +887,7 @@ def test_filterable_prefix_uses_realized_range_before_artifact(tmp_path):
             assert not scores._future_.done()
             assert not totals._future_.done()
         finally:
-            producer_exit.set_result(None)
+            source_ready.set_result(data)
 
     assert totals.view(dict) == {'s1': '4'}
 
@@ -851,27 +908,80 @@ def test_incompatible_axis_path_waits_for_artifact():
         assert view == {'a1': '4'}
 
 
+@pytest.mark.parametrize('has_assignment_axis', [True, False])
+def test_mapped_axis_switch_waits_for_artifact(tmp_path, monkeypatch,
+                                               has_assignment_axis):
+    data = Artifact.import_data(AssignmentScores, {
+        's1/a1': '4', 's1/a2': '5', 's2/a1': '6',
+    })
+    missing_axis = "AssignmentScores has no axis ('assignment',)"
+    if not has_assignment_axis:
+        monkeypatch.delitem(PluginManager().axes,
+                            (AssignmentScores, ForEach['assignment']))
+
+    source_ready = Future()
+    assignment_reads = []
+    open_axis = Artifact._axis
+
+    def observe_axis(artifact, pattern, recorder=None):
+        if pattern.axes == ('assignment',):
+            assert students._future_.done()
+            assignment_reads.append(artifact.uuid)
+        return open_axis(artifact, pattern, recorder)
+
+    config = Config(
+        executors=[SerializingExecutor(label='default', max_threads=2)],
+        run_dir=str(tmp_path),
+    )
+    expected = (nullcontext() if has_assignment_axis
+                else pytest.raises(DependencyError))
+    # Both actions run normally. Gate the original input's publication to
+    # hold the student's archive open after its coordinate futures settle.
+    with (_pending_scores(data, source_ready, pattern=ForEach['student'])
+          as pending_input, patch.object(Artifact, '_axis', observe_axis),
+          ParallelConfig(config), expected, ParallelContext() as ctx):
+        try:
+            copy_students = ctx.get_action(
+                'dummy_plugin', 'copy_student_scores')
+            sum_assignments = ctx.get_action(
+                'dummy_plugin', 'sum_assignment_scores')
+            students = copy_students(pending_input).output
+            totals = sum_assignments(students).totals
+            _, cells, _ = students._coordinate_index.result(timeout=5)
+            assert set(cells) == {Coord(student='s1'), Coord(student='s2')}
+            for cell in cells.values():
+                cell.future.result(timeout=5)
+            assert not students._future_.done()
+            assert not totals._coordinate_index.done()
+            assert not assignment_reads
+        finally:
+            source_ready.set_result(data)
+
+    assert assignment_reads == [students.uuid]
+    if has_assignment_axis:
+        assert totals.view(dict) == {'a1': '10', 'a2': '5'}
+    else:
+        with pytest.raises(DependencyError) as error:
+            totals.result()
+        cause = error.value.__cause__
+        assert isinstance(cause, ValueError)
+        assert str(cause) == missing_axis
+
+
 @pytest.mark.parametrize('coverage', ['optional', 'required'])
 def test_optional_broadcast_does_not_restore_filtered_composite_cells(
     coverage, tmp_path,
 ):
     filtering = Event()
     release_filter = Event()
-    producer_exit = Future()
+    source_ready = Future()
     dispatched = []
     dispatch_cells = ParallelContext._dispatch_cells_
 
-    def observe_dispatch(ctx, cells, *, cleanup):
+    def observe_dispatch(ctx, cells):
         if ctx.action_obj.id == 'add_offset':
             dispatched.extend(cells)
-        return dispatch_cells(ctx, cells, cleanup=cleanup)
-
-    def hold_score_batches(cells, executor):
-        cells = tuple(cells)
-        job = _submit_batch(cells, executor)
-        if cells[0].action.id == 'filter_scores':
-            return after_all((job, producer_exit), lambda _: None)
-        return job
+        return dispatch_cells(ctx, cells)
     observed = []
 
     def filter_scores(
@@ -912,11 +1022,10 @@ def test_optional_broadcast_does_not_restore_filtered_composite_cells(
         offsets = Artifact.import_data('Mapping', {'s1': '10'})
         with (patch.object(ParallelContext, '_dispatch_cells_',
                            observe_dispatch),
-              patch('rachis.sdk.context.parallel._submit_batch',
-                    hold_score_batches),
+              _pending_scores(scores, source_ready) as source,
               ParallelConfig(config), ParallelContext(None) as ctx):
             retained = ctx.get_action('dummy_plugin', 'filter_scores')(
-                scores).retained
+                source).retained
             output = ctx.get_action('dummy_plugin', 'add_offset')(
                 retained, offsets).output
             try:
@@ -935,7 +1044,7 @@ def test_optional_broadcast_does_not_restore_filtered_composite_cells(
                 assert not retained._future_.done()
             finally:
                 release_filter.set()
-                producer_exit.set_result(None)
+                source_ready.set_result(scores)
 
     assert [(key.student, key.assignment) for key in dispatched] == [
         ('s1', 'a1'), ('s2', 'a1'),
@@ -956,30 +1065,31 @@ def test_optional_broadcast_does_not_restore_filtered_composite_cells(
 def test_parallel_root_cleans_up_mapped_work_after_pipeline_error(tmp_path):
     pipeline = get_dummy_plugin().pipelines['mapped_sample_pipeline']
     data = Artifact.import_data('Mapping', {'s1': '4', 's2': '5'})
-    commits = []
+    attempts = []
 
     def fail_after_dispatch(ctx, data):
         ctx.get_action('dummy_plugin', 'filter_samples')(data)
         raise ValueError('pipeline failed after dispatch')
 
-    def observe_commit(path, outcome):
-        result = commit_attempt(path, outcome)
-        assert path.is_file()
-        commits.append(path)
-        return result
+    @contextmanager
+    def observe_attempt(frame):
+        yield
+        if frame.action.id == 'filter_samples':
+            for path in frame.staging_paths.values():
+                assert path.parent.is_dir()
+                attempts.append(path.parent)
 
     config = Config(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path),
     )
     with (patch.object(pipeline, '_callable', fail_after_dispatch),
-          patch('rachis.sdk.mapped.commit_attempt', observe_commit),
-          ParallelConfig(config)):
-        with pytest.raises(ValueError, match='pipeline failed after dispatch'):
-            pipeline.parallel(data)
+          pytest.raises(ValueError, match='pipeline failed after dispatch'),
+          ObservedParallelContext.observe(config, observe_attempt) as ctx):
+        ctx.get_action('dummy_plugin', pipeline.id)(data)
 
-        assert len(commits) == 2
-        assert all(not path.parent.exists() for path in commits)
+    assert len(attempts) == 4
+    assert all(not path.exists() for path in attempts)
 
 
 def test_range_alignment_excludes_failed_cells_before_dispatch(tmp_path):
@@ -1035,50 +1145,59 @@ def test_range_alignment_excludes_failed_cells_before_dispatch(tmp_path):
     assert observed == [('4', 'yes')]
 
 
-def test_partial_batch_submission_drains_worker_before_workspace_cleanup(
+def test_partial_cell_submission_drains_worker_before_workspace_cleanup(
     tmp_path,
 ):
-    data = Artifact.import_data('Mapping', {'s1': '4', 's2': '5'})
-    cleanup_started = Event()
+    data = Artifact.import_data('Mapping', {'s1': '4', 's2': '5', 's3': '6'})
+    release_worker = Event()
     submitted = []
     completed = []
-    inner_apply = MappedMethod._inner_apply
 
-    def fail_second_submission(cells, executor):
+    def fail_second_submission(frame, executor):
         if submitted:
-            raise ValueError('second batch failed to submit')
-        cells = tuple(cells)
-        submitted.append(cells[0].path)
-        return _submit_batch(cells, executor)
+            raise ValueError('second cell failed to submit')
+        path, = frame.staging_paths.values()
+        submitted.append(path.parent)
 
-    def finish_after_cleanup_starts(self, frame):
-        outcome = inner_apply(self, frame)
-        assert cleanup_started.wait(timeout=5)
-        assert frame.path.is_file()
-        completed.append(frame.path)
-        return outcome
+        def observe_staged_output(outcomes):
+            assert path.is_file()
+            assert set(path.parent.glob('*.blob')) == {path}
+            completed.append(path.parent)
+            return outcomes[0]
 
-    def drain_batches(jobs):
-        cleanup_started.set()
-        wait(jobs)
+        job = _submit_app(frame, executor)
+        return after_all((job,), observe_staged_output)
+
+    @contextmanager
+    def finish_after_submission_fails(frame):
+        yield
+        assert release_worker.wait(timeout=5)
 
     config = Config(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path),
     )
-    with (patch('rachis.sdk.context.parallel._submit_batch',
+    with (patch('rachis.sdk.context.parallel._submit_app',
                 fail_second_submission),
-          patch('rachis.sdk.context.parallel.wait', drain_batches),
-          patch.object(MappedMethod, '_inner_apply',
-                       finish_after_cleanup_starts),
-          ParallelConfig(config)):
-        with (pytest.raises(ValueError, match='second batch failed to submit'),
-              ParallelContext(None) as ctx):
-            ctx.get_action('dummy_plugin', 'increment_samples')(data, 1)
+          pytest.raises(ValueError, match='second cell failed to submit'),
+          ObservedParallelContext.observe(
+              config, finish_after_submission_fails) as ctx):
+        output = ctx.get_action('dummy_plugin', 'increment_samples')(
+            data, 1).output
+        try:
+            _, cells, _ = output._coordinate_index.result(timeout=5)
+            for sample in ('s2', 's3'):
+                with pytest.raises(ValueError, match='failed to submit'):
+                    cells[Coord(sample=sample)].future.result(timeout=5)
+            assert not cells[Coord(sample='s1')].future.done()
+            assert not output._future_.done()
+            assert submitted[0].is_dir()
+        finally:
+            release_worker.set()
 
     assert completed == submitted
-    path, = submitted
-    assert not path.parent.exists()
+    directory, = submitted
+    assert not directory.exists()
 
 
 def test_parallel_proxy_surfaces_mapped_finalization_error(tmp_path):
@@ -1096,144 +1215,90 @@ def test_parallel_proxy_surfaces_mapped_finalization_error(tmp_path):
             result.retained.result()
 
 
-def test_late_batch_failure_invalidates_artifacts_after_cell_commit(tmp_path):
-    data = Artifact.import_data('Mapping', {'s1': '4'})
-    consumer_committed = Event()
-    batch_exit = Future()
-    inner_apply = MappedMethod._inner_apply
+def test_cell_app_failure_invalidates_artifacts_after_another_cell(tmp_path):
+    data = Artifact.import_data('Mapping', {'s1': '4', 's2': '5'})
+    failure = 'producer app failed'
+    producer_staged = Future()
+    producer_exit = Future()
 
-    def hold_producer_batch_open(cells, executor):
-        cells = tuple(cells)
-        job = _submit_batch(cells, executor)
-        if cells[0].action.id == 'filter_samples':
-            return after_all((job, batch_exit), lambda _: None)
+    def hold_producer_cell_open(frame, executor):
+        job = _submit_app(frame, executor)
+        if (frame.action.id == 'filter_samples'
+                and frame.coordinate.sample == 's2'):
+            after_all((job,), lambda _: None, into=producer_staged)
+            return after_all((job, producer_exit), lambda values: values[0])
         return job
-
-    def observe_consumer(self, frame):
-        outcome = inner_apply(self, frame)
-        if self.id == 'increment_samples':
-            consumer_committed.set()
-        return outcome
 
     config = Config(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path),
     )
-    with (patch('rachis.sdk.context.parallel._submit_batch',
-                hold_producer_batch_open),
-          patch.object(MappedMethod, '_inner_apply', observe_consumer),
+    with (patch('rachis.sdk.context.parallel._submit_app',
+                hold_producer_cell_open),
           ParallelConfig(config)):
-        with (pytest.raises(RuntimeError, match='producer batch failed'),
+        with (pytest.raises(RuntimeError, match=failure),
               ParallelContext(None) as ctx):
             producer = ctx.get_action('dummy_plugin', 'filter_samples')(
                 data).all_samples
             consumer = ctx.get_action('dummy_plugin', 'increment_samples')(
                 producer, 1).output
             try:
-                assert consumer_committed.wait(timeout=5)
+                producer_staged.result(timeout=5)
+                _, consumer_cells, _ = consumer._coordinate_index.result(
+                    timeout=5)
+                consumer_cells[Coord(sample='s1')].future.result(timeout=5)
+                _, cells, _ = producer._coordinate_index.result(timeout=5)
+                assert not cells[Coord(sample='s2')].future.done()
             finally:
-                batch_exit.set_exception(RuntimeError('producer batch failed'))
+                producer_exit.set_exception(RuntimeError(failure))
 
         for output in (producer, consumer):
-            with pytest.raises(RuntimeError, match='producer batch failed'):
+            with pytest.raises(RuntimeError, match=failure):
                 output.result()
 
 
-def test_batch_continues_after_a_cell_fails(tmp_path):
+def test_cell_failure_does_not_prevent_other_cells_from_succeeding(tmp_path):
     data = Artifact.import_data('Mapping', {'s1': 'invalid', 's2': '4'})
-    outcomes = {}
-
-    def observe_commit(path, outcome):
-        result = commit_attempt(path, outcome)
-        outcomes[path.name] = read_commit(path)
-        return result
-
-    def one_batch(ctx, cells):
-        yield tuple(cells)
 
     config = Config(
         executors=[ThreadPoolExecutor(label='default', max_threads=2)],
         run_dir=str(tmp_path),
     )
-    with (patch.object(ParallelContext, '_batches', one_batch),
-          patch('rachis.sdk.mapped.commit_attempt', observe_commit),
-          ParallelConfig(config)):
-        with (pytest.raises(RuntimeError, match='Mapped cell.*s1.*failed'),
+    with ParallelConfig(config):
+        failure = 'Mapped cell.*s1.*failed'
+        with (pytest.raises(RuntimeError, match=failure),
               ParallelContext(None) as ctx):
-            ctx.get_action('dummy_plugin', 'filter_samples')(data)
-    assert isinstance(outcomes['0.cell'], Exception)
-    assert isinstance(outcomes['1.cell'], Path)
+            output = ctx.get_action('dummy_plugin', 'filter_samples')(
+                data).all_samples
+            _, cells, _ = output._coordinate_index.result(timeout=5)
+            with pytest.raises(RuntimeError, match=failure):
+                cells[Coord(sample='s1')].future.result(timeout=5)
+            cell = cells[Coord(sample='s2')].future.result(timeout=5)
+            with cell.open() as value:
+                assert value == '4'
 
 
-@pytest.mark.parametrize('value', ['4', '-5', 'invalid'])
-def test_cell_attempts_are_reused_without_evaluation_or_publication(value):
-    method = get_dummy_plugin().methods['filter_samples']
-    data = Artifact.import_data('Mapping', {'s1': value})
-
-    class RepeatingContext(Context):
-        def _dispatch_cells_(self, cells, *, cleanup):
-            futures = {}
-            for coord, cell in cells.items():
-                retry = copy(cell)
-                first = futures[coord] = as_future(cell)
-                committed = cell.path.read_bytes()
-                if first.exception() is None:
-                    trace = (first.result() / 'transformers').read_bytes()
-                # A transported retry can recover its attempt without inputs.
-                retry.bound_arguments = {}
-                retry = dill.loads(dill.dumps(retry))
-                repeated = as_future(retry)
-                assert cell.path.read_bytes() == committed
-                if first.exception() is not None:
-                    assert str(repeated.exception()) == str(first.exception())
-                else:
-                    assert repeated.result() == first.result()
-                    trace_path = repeated.result() / 'transformers'
-                    assert trace_path.read_bytes() == trace
-            return futures, ()
-
-    with patch('rachis.sdk.mapped.commit_attempt',
-               wraps=commit_attempt) as publish:
-        call = method._outer_bind(lambda: RepeatingContext(method))
-        if value == 'invalid':
-            with pytest.raises(RuntimeError, match='Mapped cell.*s1.*failed'):
-                call(data)
-        else:
-            result = call(data)
-            assert result.retained.view(dict) == (
-                {'s1': value} if value == '4' else {})
-            assert result.all_samples.view(dict) == {'s1': value}
-        assert publish.call_count == 1
-
-
-def test_cell_records_failure_after_evaluation_wrappers_unwind():
+def test_cell_cleans_up_after_evaluation_wrapper_fails():
     method = get_dummy_plugin().methods['increment_samples']
     data = Artifact.import_data('Mapping', {'s1': '4'})
-    events = []
     workspaces = []
 
     @contextmanager
     def fail_on_exit(frame):
         yield
-        events.append('callable returned')
-        workspaces.append(frame.workspace)
+        workspaces.extend(frame.staging_paths.values())
+        for path in frame.staging_paths.values():
+            path.write_text('partially staged')
         raise ValueError('failed during unwind')
 
     class ObservedContext(Context):
         inner_apply_wrappers = (fail_on_exit,)
 
-    def observe_commit(path, outcome):
-        assert isinstance(outcome, RuntimeError)
-        assert isinstance(outcome.__cause__, ValueError)
-        workspace, = workspaces
-        assert not workspace.exists()
-        events.append('published failure')
-        return commit_attempt(path, outcome)
-
-    with patch('rachis.sdk.mapped.commit_attempt', observe_commit):
-        with pytest.raises(RuntimeError, match='failed during unwind'):
-            method._outer_bind(lambda: ObservedContext(method))(data, 1)
-    assert events == ['callable returned', 'published failure']
+    with pytest.raises(RuntimeError, match='failed during unwind') as error:
+        method._outer_bind(lambda: ObservedContext(method))(data, 1)
+    assert isinstance(error.value.__cause__, ValueError)
+    workspace, = workspaces
+    assert not workspace.exists()
 
 
 def test_filtered_output_records_a_completed_call():
