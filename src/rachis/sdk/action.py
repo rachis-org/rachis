@@ -26,6 +26,7 @@ from rachis.sdk.iresult import IResult
 from rachis.sdk.proxy import (
     ProxyResult, ProxyResultCollection, contains_proxy, output_proxy,
 )
+from rachis.sdk.recycle import recycle_lookup_wrapper
 from rachis.sdk.result import Artifact, ResultCollection, ChecksumCache
 from rachis.sdk.results import Results
 import rachis.core.type as qtype
@@ -373,6 +374,7 @@ class Action:
         track_results_wrapper,
         deprecation_wrapper,
         bind_signature_wrapper,
+        recycle_lookup_wrapper,
     )
     inner_apply_wrappers = (prepare_callable_arguments_wrapper,)
 
