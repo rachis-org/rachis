@@ -113,6 +113,8 @@ def duplicate(src, dst):
             shutil.copyfile(src, dst)
         elif e.errno == errno.ENOTSUP:  # Operation not supported
             shutil.copyfile(src, dst)
+        elif e.errno == errno.EMLINK:  # Filesystem hard-link limit reached
+            shutil.copyfile(src, dst)
         else:
             raise
 

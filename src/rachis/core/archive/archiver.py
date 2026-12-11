@@ -18,6 +18,8 @@ import io
 import yaml
 import shutil
 import subprocess
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import rachis
@@ -47,6 +49,20 @@ ArchiveRecord = collections.namedtuple(
 
 ChecksumDiff = collections.namedtuple(
     'ChecksumDiff', ['added', 'removed', 'changed'])
+
+
+@contextmanager
+def _atomic_write(path):
+    temp = tempfile.NamedTemporaryFile(
+        mode='w', dir=path.parent, prefix='.tmp-', delete=False)
+    try:
+        with temp:
+            yield temp
+        if path.exists():
+            shutil.copymode(path, temp.name)
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 
 class _Archive:
@@ -845,9 +861,10 @@ class Archiver:
                     yield (match.group(1), match.group(2))
 
     def write_checksums(self, checksums):
-        with open(self.root_dir / self._fmt.CHECKSUM_FILE, 'w') as fh:
-            for k, v in checksums.items():
-                fh.write(f'{v}  {k}\n')
+        with _atomic_write(self.root_dir / self._fmt.CHECKSUM_FILE) as fh:
+            for item in checksums.items():
+                fh.write(util.to_checksum_format(*item))
+                fh.write('\n')
 
     def has_checksums(self):
         return hasattr(self._fmt, 'CHECKSUM_FILE')
@@ -913,10 +930,7 @@ class Archiver:
         return [metadata_paths, relative_metadata_paths]
 
     def redact_metadata(self):
-        '''
-        Empties metadata files. It is also neccessary to remove the
-        corresponding lines in the `checksums` file.
-        '''
+        """Replace metadata with empty files and update the checksums."""
         metadata_paths, relative_metadata_paths = self.metadata_paths()
 
         if len(metadata_paths) == 0:
@@ -930,20 +944,20 @@ class Archiver:
                 'metadata files.'
             )
 
-        # Empty metadata files
+        checksums = self.get_checksums() if self.has_checksums() else None
+
+        # Replace each inode so other results sharing it keep their metadata.
         for metadata_path in metadata_paths:
-            open(metadata_path, 'w').close()
-
-        # Re-write checksums for empty metadata files
-        checksums = self.get_checksums()
-
-        for k, v in checksums.items():
-            if any(path in k for path in relative_metadata_paths):
-                checksums[k] = checksum(
-                    self.root_dir / k, self._fmt.CHECKSUM_FILE.split('.')[1]
+            with _atomic_write(metadata_path):
+                pass
+            if checksums is not None:
+                relative_path = str(metadata_path.relative_to(self.root_dir))
+                checksums[relative_path] = checksum(
+                    metadata_path, self._fmt.CHECKSUM_TYPE
                 )
 
-        self.write_checksums(checksums)
+        if checksums is not None:
+            self.write_checksums(checksums)
 
         joined = '\n'.join(str(p) for p in metadata_paths)
         annotation = Note(

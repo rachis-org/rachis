@@ -21,6 +21,7 @@ from rachis.sdk.result import ResultMetadata
 from rachis.sdk.proxy import ProxyResult
 from rachis.core.annotate import Signature
 import rachis.core.archive as archive
+from rachis.core.cache import Cache
 import rachis.core.exceptions as exceptions
 
 from rachis.core.testing.format import IntSequenceDirectoryFormat
@@ -824,6 +825,49 @@ class TestRedactMetadata(unittest.TestCase):
     def test_redact_metadata_no_metadata(self):
         with self.assertRaisesRegex(ValueError, 'Result without metadata'):
             self.artifact3.redact_metadata()
+
+
+def test_redaction_preserves_shared_provenance(tmp_path):
+    metadata_file = tmp_path / 'metadata.tsv'
+    metadata_file.write_text('sample-id\tgroup\nsample-1\tA\n')
+    metadata = Metadata.load(metadata_file)
+    actions = get_dummy_plugin().actions
+
+    with Cache(tmp_path / 'cache'):
+        root = Artifact.import_data(IntSequence1, [1, 2, 3, 4])
+        parent, = actions['identity_with_metadata'](root, metadata)
+        left, right = actions['split_ints'](parent)
+        cache_copy = Cache(tmp_path / 'other-cache').save(left, 'left')
+
+        parent_tsv, = parent.metadata_paths()[0]
+        left_tsv, = left.metadata_paths()[0]
+        right_tsv, = right.metadata_paths()[0]
+        copy_tsv, = cache_copy.metadata_paths()[0]
+        for path in (left_tsv, right_tsv, copy_tsv):
+            assert parent_tsv.samefile(path)
+
+        action_yaml = pathlib.Path('action/action.yaml')
+        left_action = left._archiver.provenance_dir / action_yaml
+        right_action = right._archiver.provenance_dir / action_yaml
+        assert not left_action.samefile(right_action)
+
+        left.redact_metadata()
+
+        assert left_tsv.read_bytes() == b''
+        assert not left_tsv.samefile(parent_tsv)
+        assert parent_tsv.stat().st_size > 0
+        assert parent_tsv.samefile(right_tsv)
+        assert parent_tsv.samefile(copy_tsv)
+        for artifact in (parent, left, right, cache_copy):
+            artifact.validate_checksums()
+
+        other = Artifact.import_data(IntSequence2, [5])
+        # The checksum cache sees the unredacted input last, while provenance
+        # takes their common ancestor's TSV from the redacted input first.
+        child, = actions['concatenate_ints'](left, right, other, 6, 7)
+        child_tsv, = child.metadata_paths()[0]
+        assert child_tsv.samefile(left_tsv)
+        child.validate_checksums()
 
 
 @pytest.fixture

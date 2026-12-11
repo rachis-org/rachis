@@ -1030,6 +1030,9 @@ class ChecksumCache:
 
         for fp, checksum in artifact.get_checksums().items():
             path = pathlib.Path(fp)
+            # Redacted and unredacted metadata can have the same cache key.
+            if path.suffix == '.tsv':
+                continue
 
             if path.is_relative_to(pathlib.Path("provenance/artifacts")):
                 key = path.relative_to(pathlib.Path("provenance/artifacts"))
