@@ -19,6 +19,7 @@ from unittest.mock import patch
 from parsl import Config
 from parsl.executors import ThreadPoolExecutor
 from parsl.serialize import pack_apply_message, unpack_apply_message
+import pandas as pd
 import pytest
 import dill
 
@@ -158,9 +159,10 @@ def test_filtered_metadata_joins_composite_coordinates(tmp_path, parallel):
         (result,) = select(scores, selected)
         return result
 
-    source = tmp_path / 'metadata.tsv'
-    source.write_text('id\tlabel\na1\tkeep\na2\tdrop\nunused\tkeep\n')
-    metadata = Metadata.load(source)
+    metadata = Metadata(pd.DataFrame(
+        {'label': ['keep', 'drop', 'keep']},
+        index=pd.Index(['a1', 'a2', 'unused'], name='id'),
+    ))
     scores = Artifact.import_data(
         AssignmentScores, {'s1/a1': '4', 's1/a2': '5', 's2/a1': '6'},
     )
@@ -179,6 +181,7 @@ def test_filtered_metadata_joins_composite_coordinates(tmp_path, parallel):
             description='',
         )
         pipeline = plugin.pipelines['select_scores']
+        where = "label = 'keep'"
         if parallel:
             executor = SerializingExecutor(label='default', max_threads=2)
             config = Config(
@@ -186,13 +189,12 @@ def test_filtered_metadata_joins_composite_coordinates(tmp_path, parallel):
                 run_dir=str(tmp_path),
             )
             with ParallelConfig(config):
-                results = pipeline.parallel(
-                    scores, metadata, "label = 'keep'",
-                )._result()
+                output = pipeline.parallel(scores, metadata, where).output
+                observed = output.view(dict)
         else:
-            results = pipeline(scores, metadata, "label = 'keep'")
+            observed = pipeline(scores, metadata, where).output.view(dict)
 
-    assert results.output.view(dict) == {'s1/a1': '4:keep', 's2/a1': '6:keep'}
+    assert observed == {'s1/a1': '4:keep', 's2/a1': '6:keep'}
 
 
 def test_mapped_provenance_appends_axis_and_cell_transformations():
