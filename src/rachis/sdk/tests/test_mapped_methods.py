@@ -507,7 +507,10 @@ def test_serialized_cells_resume_at_evaluation():
     assert call(data, 1).output.view(dict) == {'s1': '5', 's2': '6'}
 
 
-def test_parsl_plans_ready_coordinates_before_broadcast_inputs_arrive():
+@pytest.mark.parametrize('named_pool', [False, True])
+def test_parsl_plans_ready_coordinates_before_broadcast_inputs_arrive(
+    tmp_path, named_pool,
+):
     source = Future()
     broadcast = Future()
     planned = Event()
@@ -537,9 +540,12 @@ def test_parsl_plans_ready_coordinates_before_broadcast_inputs_arrive():
             name='Add offsets to samples', description='',
         )
         method = plugin.methods['add_offsets']
+        pool = (Cache(tmp_path / 'cache').create_pool('recycle')
+                if named_pool else nullcontext())
         with (
             patch.object(method, 'inner_bind_wrappers',
                          (*method.inner_bind_wrappers, observe_plan)),
+            pool,
             ParallelConfig(),
             ParallelContext(None) as ctx,
         ):
@@ -722,6 +728,45 @@ def test_mapped_reserves_uuids_with_pending_inputs(tmp_path, through_alias):
 
         assert sorted(produced) == ['-5', '4', '6']
         assert sorted(consumed) == ['-5', '4']
+
+
+def test_mapped_reservation_is_visible_to_the_next_pipeline_call(tmp_path):
+    plugin = get_dummy_plugin()
+    data = Artifact.import_data(Mapping, {'s1': '4'})
+    relay_calls = []
+
+    def relay(ctx, data):
+        relay_calls.append(data)
+        return data
+
+    def feed_relay(ctx, data, run):
+        increment = ctx.get_action('dummy_plugin', 'increment_samples')
+        source = increment(data, 1).output
+        if isinstance(source, ProxyArtifact):
+            assert not source._future_.done()
+            assert source._reserved_uuid is not None
+        return ctx.get_action('dummy_plugin', 'relay')(source).output
+
+    cache = Cache(tmp_path / 'cache')
+    config = Config(
+        executors=[ThreadPoolExecutor(label='default', max_threads=2)],
+        internal_tasks_max_threads=1,
+        run_dir=str(tmp_path / 'parsl'),
+    )
+    with (patch.dict(plugin.pipelines), cache.create_pool('recycle'),
+          ParallelConfig(config)):
+        for pipeline, parameters in ((relay, {}), (feed_relay, {'run': Int})):
+            plugin.pipelines.register_function(
+                pipeline, inputs={'data': Mapping}, parameters=parameters,
+                outputs={'output': Mapping}, name=pipeline.__name__,
+                description='',
+            )
+        action = plugin.pipelines['feed_relay']
+        assert action.parallel(data, 1).output.view(dict) == {'s1': '5'}
+        # Change the outer key so only the child calls can be recycled.
+        assert action.parallel(data, 2).output.view(dict) == {'s1': '5'}
+
+    assert len(relay_calls) == 1
 
 
 @pytest.mark.parametrize('mapped', [False, True])

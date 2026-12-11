@@ -6,11 +6,10 @@
 # The full license is in the file LICENSE, distributed with this software.
 # ----------------------------------------------------------------------------
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import contextmanager
 import os
 from tempfile import TemporaryDirectory
-from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -215,43 +214,39 @@ class TestActionWrappers(unittest.TestCase):
                 self.assertTrue(future.done())
                 self.assertEqual(future.result().out.uuid, cached.out.uuid)
 
-    def test_recycle_waits_for_reserved_uuid_before_artifact(self):
-        checked_uuid = Event()
-
-        class PendingMappedArtifact(PendingArtifact):
-            @property
-            def _reserved_uuid(self):
-                uuid = self.reserved_uuid
-                checked_uuid.set()
-                return uuid
-
-            @_reserved_uuid.setter
-            def _reserved_uuid(self, uuid):
-                self.reserved_uuid = uuid
-
+    def test_recycle_uses_reserved_uuid_before_artifact(self):
         artifact = Artifact.import_data(IntSequence1, [1, 2, 3])
         index = Future()
-        pending = PendingMappedArtifact(
-            Future(), None, IntSequence1, coordinate_index=index)
-
-        def advertise_uuid():
-            self.assertTrue(checked_uuid.wait(timeout=5))
-            pending._reserved_uuid = artifact.uuid
-            index.set_result(None)
+        pending = PendingArtifact(
+            Future(), None, IntSequence1, coordinate_index=index,
+            reserved_uuid=artifact.uuid)
 
         with TemporaryDirectory() as directory:
             cache = Cache(os.path.join(directory, 'cache'))
             with cache.create_pool('recycle'):
                 call = Context().get_action('dummy_plugin', 'split_ints')
                 cached = call(artifact)
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    advertised = executor.submit(advertise_uuid)
-                    recycled = call(pending)
-                    advertised.result()
+                recycled = call(pending)
 
+                self.assertFalse(index.done())
                 self.assertFalse(pending._future_.done())
                 self.assertEqual(recycled.left.uuid, cached.left.uuid)
                 self.assertEqual(recycled.right.uuid, cached.right.uuid)
+
+    def test_unreserved_pending_input_bypasses_recycling(self):
+        action = self.plugin.methods['split_ints']
+        pending = PendingArtifact(Future(), None, IntSequence1)
+        deferred = Results._from_future(Future(), action.signature.outputs)
+        with TemporaryDirectory() as directory:
+            cache = Cache(os.path.join(directory, 'cache'))
+            with cache.create_pool('recycle'), patch.object(
+                Context, '_dispatch_action_', return_value=deferred,
+            ) as dispatch:
+                self.assertIs(action(pending), deferred)
+
+        (frame,), _ = dispatch.call_args
+        self.assertIs(frame.bound_arguments['ints'], pending)
+        self.assertIsNone(frame.publication_claim)
 
     def test_invalid_input_raises_with_a_named_pool(self):
         with TemporaryDirectory() as directory:

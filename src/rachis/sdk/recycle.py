@@ -8,7 +8,6 @@
 
 """Resolve reusable invocations and coordinate single-writer publication."""
 
-from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import contextmanager, suppress
 from datetime import timedelta
 from threading import Event, Lock, Thread
@@ -85,7 +84,8 @@ def _load_member(pool, uuid):
     return pool.load(uuid)
 
 
-def _bind_invocation(frame, *, resolve=False):
+def _bind_invocation(frame):
+    """Build a recycle key from identities already available at binding."""
     pool = frame.ctx.cache.named_pool
     if pool is None or not frame.output_types:
         return None
@@ -99,16 +99,9 @@ def _bind_invocation(frame, *, resolve=False):
     inputs = []
     for proxy in proxies:
         reserved = getattr(proxy, '_reserved_uuid', None)
-        index = getattr(proxy, '_coordinate_index', None)
-        if (reserved is None and resolve and index is not None
-                and not proxy._future_.done()):
-            # The coordinator advertises the UUID before the index is ready.
-            # The artifact can also complete without a reserved UUID.
-            wait((index, proxy._future_), return_when=FIRST_COMPLETED)
-            reserved = proxy._reserved_uuid
         if reserved is not None:
             inputs.append(str(reserved))
-        elif resolve or proxy._future_.done():
+        elif proxy._future_.done():
             inputs.append(proxy.result())
         else:
             return None
@@ -296,16 +289,20 @@ class InvocationLease:
 
 @contextmanager
 def recycle_lookup_wrapper(frame):
-    """Reuse completed results and reject live contenders before dispatch."""
-    mapped = frame.action.signature.is_mapped
-    invocation = _bind_invocation(frame, resolve=not mapped)
-    if invocation is not None:
-        frame.results = invocation.lookup()
-        if frame.results is None:
-            InvocationLease.reject_live_owner(invocation.directory / 'LOCK')
+    """Reuse completed results or reserve identities when inputs are known."""
+    # Inner action wrappers can try again after dispatch resolves dependencies.
+    # An outer claim already owns publication through completion.
+    if frame.publication_claim is not None:
+        yield
+        return
 
-    # Mapped binding owns its claim, including on a retry with pending inputs.
-    if invocation is None or frame.results is not None or mapped:
+    invocation = _bind_invocation(frame)
+    if invocation is None:
+        yield
+        return
+
+    frame.results = invocation.lookup()
+    if frame.results is not None:
         yield
         return
 
