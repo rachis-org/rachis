@@ -29,6 +29,7 @@ import dateutil.relativedelta as relativedelta
 import rachis
 import rachis.core.util as util
 from rachis.core.cite import Citations
+from rachis.util import duplicate
 
 
 IMPORTLIB_DISTRIBUTIONS_CACHE = None
@@ -335,7 +336,8 @@ class ProvenanceCapture:
             # Handle root node of ancestor
             shutil.copytree(
                 str(other_path), str(destination),
-                ignore=shutil.ignore_patterns(self.ANCESTOR_DIR + '*'))
+                ignore=shutil.ignore_patterns(self.ANCESTOR_DIR + '*'),
+                copy_function=duplicate)
 
             # Handle ancestral nodes of ancestor
             grandcestor_path = other_path / self.ANCESTOR_DIR
@@ -343,7 +345,8 @@ class ProvenanceCapture:
                 for grandcestor in grandcestor_path.iterdir():
                     destination = self.ancestor_dir / grandcestor.name
                     if not destination.exists():
-                        shutil.copytree(str(grandcestor), str(destination))
+                        shutil.copytree(grandcestor, destination,
+                                        copy_function=duplicate)
 
         # preserve ancestral annotations
         annotations_dir = artifact._archiver.annotations_dir
@@ -351,7 +354,8 @@ class ProvenanceCapture:
             for annotation in annotations_dir.iterdir():
                 destination = self.temp_annotations_dir / annotation.name
                 if not destination.exists():
-                    shutil.copytree(str(annotation), str(destination))
+                    shutil.copytree(annotation, destination,
+                                    copy_function=duplicate)
 
         return str(artifact.uuid)
 
@@ -546,7 +550,8 @@ class ProvenanceCapture:
         # create a copy of the backing dir so factory (the hard stuff is
         # mostly done by this point)
         forked._build_paths()
-        distutils.dir_util.copy_tree(str(self.path), str(forked.path))
+        shutil.copytree(self.path, forked.path, dirs_exist_ok=True,
+                        copy_function=duplicate)
 
         return forked
 

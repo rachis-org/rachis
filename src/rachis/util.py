@@ -100,21 +100,21 @@ def duplicate(src, dst):
         # os.link will give a FileExists error
         raise OSError(errno.EISDIR, "Is a directory", dst)
 
-    if os.path.exists(dst):
+    if os.path.lexists(dst):
         # shutil.copyfile will overwrite the existing file
         raise OSError(errno.EEXIST, "File exists", src, "File exists", dst)
 
     try:
         os.link(src, dst)
     except OSError as e:
-        if e.errno == errno.EXDEV:  # Invalid cross-device link
-            shutil.copyfile(src, dst)
-        elif e.errno == errno.EPERM:  # Permissions/ownership error
-            shutil.copyfile(src, dst)
-        elif e.errno == errno.ENOTSUP:  # Operation not supported
-            shutil.copyfile(src, dst)
-        else:
+        if e.errno not in (
+            errno.EXDEV,  # Invalid cross-device link
+            errno.EPERM,  # Permissions/ownership error
+            errno.ENOTSUP,  # Operation not supported
+            errno.EMLINK,  # Filesystem hard-link limit reached
+        ):
             raise
+        shutil.copy2(src, dst)
 
 
 def get_filepath_from_package(package, relative_filepath):
