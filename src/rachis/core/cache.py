@@ -1645,11 +1645,8 @@ class Pool:
                              "currently entered pool is located at: "
                              f"'{self.cache.named_pool.path}'")
 
-        with self.cache.lock:
-            for member in self.get_data():
-                if (self.path / member).exists():
-                    alias = self.cache.process_pool._alias(member)
-                    self.cache.process_pool._make_symlink(member, alias)
+        if not self.path.is_dir():
+            raise FileNotFoundError(f"Pool directory '{self.path}' is missing")
 
         self.previously_entered_cache = previous
         _CACHE.cache = self.cache
@@ -1862,7 +1859,10 @@ class Pool:
 
         path = self.cache.data / uuid
 
-        archiver = Archiver.load_raw(path, self.cache)
+        # Establish the result's process-pool reference before the garbage
+        # collector can remove the archive.
+        with self.cache.lock:
+            archiver = Archiver.load_raw(path, self.cache)
         return Result._from_archiver(archiver)
 
     def remove(self, ref):

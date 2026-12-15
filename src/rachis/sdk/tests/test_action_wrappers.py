@@ -187,16 +187,18 @@ class TestActionWrappers(unittest.TestCase):
                           return_value=future):
             self.assertIs(action.asynchronous(), future)
 
-    def test_scalar_recycling_does_not_build_the_pool_index(self):
+    def test_scalar_recycling_does_not_scan_the_pool(self):
         action = self.plugin.methods['no_input_method']
         with TemporaryDirectory() as directory:
             cache = Cache(os.path.join(directory, 'cache'))
             pool = cache.create_pool('recycle')
-            with pool, patch.object(
-                pool, 'create_index',
-                side_effect=AssertionError('Indexed pool'),
-            ):
+            with pool:
                 first = action()
+            with (
+                patch.object(pool, 'get_data',
+                             side_effect=AssertionError('Scanned pool')),
+                pool,
+            ):
                 second = action()
         self.assertEqual(first.out.uuid, second.out.uuid)
 
