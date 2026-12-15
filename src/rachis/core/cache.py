@@ -1977,7 +1977,32 @@ class Pool:
             staged.replace(manifest)
 
     def create_index(self):
-        """Index the published outputs of recorded executions."""
+        """Rebuild the index of outputs published to this named pool.
+
+        The index maps each execution UUID to the outputs listed in the
+        provenance of the pool's artifacts. A single output maps to its
+        artifact UUID. A collection maps each member's key, position, and
+        collection size to its artifact UUID.
+
+        .. code-block:: python
+
+            {
+                execution_uuid: {
+                    'output': artifact_uuid,
+                    'collection': {
+                        IndexedCollectionElement(key, position, size):
+                            member_uuid,
+                    },
+                },
+            }
+
+        Outputs with a recorded execution attempt are grouped by execution
+        UUID, which stays the same across retries of an invocation. During
+        pipeline resumption, collection lookup builds this index on demand
+        and refreshes it as new outputs are published. Outputs with reserved
+        UUIDs are found directly through the invocation record. The cache
+        retains a process-pool reference when a result is loaded.
+        """
         with self.cache.lock:
             self._executions = {}
             self._indexed_members = set()
