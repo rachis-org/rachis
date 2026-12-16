@@ -778,7 +778,7 @@ class TestParallelPipeline(unittest.TestCase):
 
         self.assertTrue(returned_to_caller)
 
-    def test_failure_from_discarded_nested_call_surfaces_at_scope_exit(self):
+    def test_discarded_nested_failure_leaves_the_returned_output(self):
         mapping = rachis.Artifact.import_data(Mapping, {'foo': 'a'})
         conflicting = rachis.Artifact.import_data(Mapping, {'foo': 'b'})
 
@@ -795,9 +795,10 @@ class TestParallelPipeline(unittest.TestCase):
                                outputs={'output': Mapping})
         pipeline = self.register_pipeline(discard_nested_pipeline,
                                           outputs={'output': Mapping})
-        with (rachis.sdk.parallel_config.ParallelConfig(),
-              self.assertRaisesRegex(ValueError, "Key 'foo' exists")):
-            pipeline.parallel()
+        with rachis.sdk.parallel_config.ParallelConfig():
+            result = pipeline.parallel()
+
+        self.assertEqual(result.output.view(dict), {'foo': 'a'})
 
     def test_body_failure_settles_output_and_drains_submitted_child(self):
         message = 'Pipeline body failed'

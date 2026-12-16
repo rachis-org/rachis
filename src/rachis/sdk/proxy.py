@@ -7,7 +7,7 @@
 # ----------------------------------------------------------------------------
 
 from rachis.sdk.iresult import IResult
-from rachis.sdk.futures import join, result_as_future
+from rachis.sdk.futures import after_all, join, result_as_future
 
 import rachis.core.transform as transform
 from rachis.core.type.util import is_visualization_type, is_collection_type
@@ -22,6 +22,14 @@ class Proxy:
 
     def __ne__(self, other):
         return not (self == other)
+
+
+    def _resolve_from(self, value):
+        result_as_future(value, into=self._future_)
+
+    def _set_exception(self, error):
+        if not self._future_.done():
+            self._future_.set_exception(error)
 
 
 def contains_proxy(value):
@@ -126,9 +134,31 @@ class ProxyArtifact(ProxyResult):
     """This represents a future Artifact that is being returned by a Parsl app
     """
     def __init__(self, future, selector, qiime_type=None, *,
-                 coordinate_index=None):
+                 coordinate_index=None, reserved_uuid=None):
         super().__init__(future, selector, qiime_type)
         self._coordinate_index = coordinate_index
+        self._reserved_uuid = reserved_uuid
+
+    def _resolve_from(self, value):
+        index = None
+        if isinstance(value, ProxyArtifact):
+            if self._reserved_uuid is None:
+                self._reserved_uuid = value._reserved_uuid
+            index = value._coordinate_index
+
+        if self._coordinate_index is not None:
+            if index is None:
+                self._coordinate_index.set_result(None)
+            else:
+                after_all((index,), lambda values: values[0],
+                          into=self._coordinate_index)
+        super()._resolve_from(value)
+
+    def _set_exception(self, error):
+        super()._set_exception(error)
+        index = self._coordinate_index
+        if index is not None and not index.done():
+            index.set_exception(error)
 
     def _with_future(self, future, qiime_type):
         index = self._coordinate_index
@@ -237,10 +267,12 @@ class ProxyResultCollection(Proxy):
         return self._get_element_(self._future_.result())
 
 
-def output_proxy(future, selector, qiime_type, *, coordinate_index=None):
+def output_proxy(future, selector, qiime_type, *, coordinate_index=None,
+                 reserved_uuid=None):
     if is_collection_type(qiime_type):
         return ProxyResultCollection(future, selector, qiime_type)
     if is_visualization_type(qiime_type):
         return ProxyVisualization(future, selector, qiime_type)
     return ProxyArtifact(future, selector, qiime_type,
-                         coordinate_index=coordinate_index)
+                         coordinate_index=coordinate_index,
+                         reserved_uuid=reserved_uuid)

@@ -29,6 +29,7 @@ attempt to use as a cache should have been created as a cache by QIIME 2.
 
 """
 import contextlib
+import hashlib
 import re
 import os
 import stat
@@ -43,11 +44,14 @@ import weakref
 import tempfile
 import warnings
 import threading
+import uuid
+from contextvars import ContextVar
 from sys import maxsize
 from random import randint
 from datetime import timedelta
 
 import flufl.lock
+from flufl.lock._lockfile import CLOCK_SLOP
 
 import rachis
 from .path import ArchivePath
@@ -55,7 +59,7 @@ from rachis.sdk.result import Result
 from rachis.core.util import (is_uuid4, set_permissions, touch_under_path,
                               load_action_yaml, USER_GROUP_RWX)
 from rachis.core.archive.archiver import Archiver
-from rachis.core.type import HashableInvocation, IndexedCollectionElement
+from rachis.core.type import IndexedCollectionElement
 from rachis.util import duplicate
 
 _VERSION_TEMPLATE = """\
@@ -68,6 +72,8 @@ framework: %s
 _CACHE = threading.local()
 _CACHE.cache = None
 _CACHE.temp_cache = None
+
+_PUBLICATION_CLAIMS = ContextVar('publication_claims', default={})
 
 # TODO: Do we want this on the thread local? I feel like maybe we do
 # Keep track of every cache used by this process for cleanup later
@@ -335,6 +341,16 @@ class _FluflLock(flufl.lock.Lock):
             super().__init__(*args, **kwargs)
 
 
+def _assert_owner(path, expected):
+    try:
+        owner = path.read_text()
+        expiry = path.stat().st_mtime
+    except FileNotFoundError:
+        owner, expiry = None, 0
+    if owner != expected or time.time() > expiry + CLOCK_SLOP.total_seconds():
+        raise RuntimeError('Lost ownership of the recycled invocation')
+
+
 class MEGALock(tm):
     """We need to lock out other processes with flufl, but we also need to
     lock out other threads with a Python thread lock (because parsl
@@ -378,6 +394,26 @@ class MEGALock(tm):
                 self.flufl_lock.unlock()
         finally:
             self.thread_lock.release()
+
+    @contextlib.contextmanager
+    def require_claim(self, claim):
+        """Register the expected lease owner for publications in this scope."""
+        claims = _PUBLICATION_CLAIMS.get()
+        token = _PUBLICATION_CLAIMS.set(claims | {self.flufl_fp: claim})
+        try:
+            yield
+        finally:
+            _PUBLICATION_CLAIMS.reset(token)
+
+    @contextlib.contextmanager
+    def for_publication(self, claim=None):
+        """Lock a shared write and validate the applicable claim."""
+        if claim is None:
+            claim = _PUBLICATION_CLAIMS.get().get(self.flufl_fp)
+        with self:
+            if claim is not None:
+                _assert_owner(*claim)
+            yield
 
     def __getstate__(self):
         lockless_dict = self.__dict__.copy()
@@ -432,6 +468,9 @@ class Cache:
 
     **Pools:** The pools directory contains all named (keyed) pools in the
     cache. Each pool contains symlinks to all of the data it contains.
+
+    **Mapped:** The mapped directory stores output UUID reservations and
+    invocation receipts for named pools.
 
     **Processes:** The processes directory contains process pools of the format
     <process-id>-<process-create-time>@<user> for each process that has used
@@ -890,6 +929,9 @@ class Cache:
             for pool in self.get_pools():
                 if pool not in referenced_pools:
                     self._try_to_remove_target_dir(self.pools / pool)
+                    mapped = self.path / 'mapped' / pool
+                    if mapped.is_dir():
+                        self._try_to_remove_target_dir(mapped)
                 else:
                     for data in os.listdir(self.pools / pool):
                         if not self._check_dangling_reference(
@@ -1308,7 +1350,7 @@ class Cache:
 
         dest = self.data / uuid
         alias = os.path.split(src)[0]
-        with self.lock:
+        with self.lock.for_publication():
             # Rename errors if the destination already exists
             if not os.path.exists(dest):
                 os.rename(src, dest)
@@ -1603,6 +1645,9 @@ class Pool:
                              "currently entered pool is located at: "
                              f"'{self.cache.named_pool.path}'")
 
+        if not self.path.is_dir():
+            raise FileNotFoundError(f"Pool directory '{self.path}' is missing")
+
         self.previously_entered_cache = previous
         _CACHE.cache = self.cache
         _CACHE.depth = getattr(_CACHE, 'depth', 0) + 1
@@ -1814,7 +1859,10 @@ class Pool:
 
         path = self.cache.data / uuid
 
-        archiver = Archiver.load_raw(path, self.cache)
+        # Establish the result's process-pool reference before the garbage
+        # collector can remove the archive.
+        with self.cache.lock:
+            archiver = Archiver.load_raw(path, self.cache)
         return Result._from_archiver(archiver)
 
     def remove(self, ref):
@@ -1887,18 +1935,55 @@ class Pool:
         """
         return set(os.listdir(self.path))
 
-    # TODO: This index can get created then between creation and use the
-    # backing pool could be deleted with disastrous consequences
+    def _invocation_directory(self, action_type, invocation, outputs):
+        identity = invocation.to_dict(action_type, outputs)
+        try:
+            encoded = yaml.safe_dump(identity)
+        except yaml.representer.RepresenterError:
+            return None, identity
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
+        return self.cache.path / 'mapped' / self.name / 'v1' / digest, identity
+
+    def _begin_invocation(self, directory, identity, reserve):
+        """Record the next attempt and keep any existing reservations."""
+        manifest = directory / 'invocation.yaml'
+        state = (yaml.safe_load(manifest.read_text())
+                 if manifest.is_file() else {})
+        if state.get('execution_uuid') is None:
+            state = {
+                'invocation': identity,
+                'execution_uuid': str(uuid.uuid4()),
+                'uuids': {},
+            }
+            if (directory / 'cell-commits.jsonl').exists():
+                state['isolate_cell_journal'] = True
+        state['attempt'] = state.get('attempt', 0) + 1
+        for name in reserve:
+            if name not in state['uuids']:
+                state['uuids'][name] = str(uuid.uuid4())
+        self._write_invocation(manifest, state)
+        return state
+
+    @staticmethod
+    def _write_invocation(manifest, state):
+        with tempfile.TemporaryDirectory(dir=manifest.parent) as temporary:
+            staged = pathlib.Path(temporary) / manifest.name
+            staged.write_text(yaml.safe_dump(state))
+            staged.replace(manifest)
+
     def create_index(self):
-        """Indexes all artifacts in this cache's data directory mapping the
-        QIIME 2 invocations that made the given artifacts to the given
-        artifacts in a dictionary with the following structure:
+        """Indexes artifacts from recorded executions in this named pool,
+        mapping execution UUIDs to their outputs in a dictionary with the
+        following structure.
 
         {
-            HashableInvocation(plugin_action=f'{plugin}:{action}',
-                               arguments=[input_uuids + parameters]): {
+            execution_uuid: {
                 output1_name: output1_uuid,
-                output2_name: output2_uuid,
+                output2_name: {
+                    IndexedCollectionElement(item_name, idx, total):
+                        member_uuid,
+                    ...
+                },
                 ...
             },
             ...
@@ -1908,45 +1993,37 @@ class Pool:
         data directory. This information is parsed out of these artifacts'
         provenance.
 
-        This index is used for pipeline resumption. We can tell if an artifact
-        in the cache was created by an invocation of a pipeline that is
-        identical to the one we are currently executing and take that cached
-        artifact instead of recreating it.
+        This index is used for pipeline resumption. When the invocation
+        record identifies a matching execution, we can take its published
+        collection members from the cache instead of recreating them.
         """
-        # Keep track of all invocations -> outputs
-        self.index = {}
-
         with self.cache.lock:
-            for _uuid in self.get_data():
-                # Make sure the process that indexed this artifact will still
-                # have access to it if it is otherwise removed from the cache
-                # by retaining a reference to it in our process pool
-                alias = self.cache.process_pool._alias(_uuid)
-                self.cache.process_pool._make_symlink(_uuid, alias)
+            self._executions = {}
+            self._indexed_members = set()
+            self._refresh_index()
 
-                # Get action.yaml from this artifact's provenance
-                path = self.cache.data / _uuid
-                action_yaml = load_action_yaml(path)
-                action = action_yaml['action']
+    def _refresh_index(self):
+        """Index new named-pool references, including other processes'."""
+        for member in self.get_data() - self._indexed_members:
+            if not (self.path / member).exists():
+                continue
+            document = load_action_yaml(self.cache.data / member)
+            action = document['action']
+            self._indexed_members.add(member)
+            if action.get('type') == 'import':
+                continue
+            execution = document['execution']
+            if 'attempt' in execution:
+                outputs = self._executions.setdefault(execution['uuid'], {})
+                self._add_index_output(outputs, action['output-name'], member)
 
-                # This means the artifact was created in the pipeline by
-                # ctx.make_artifact, we don't index those because we cannot
-                # guarantee that whatever view they imported was hashable. it
-                # would be better to create an action that produces the
-                # artifact rather than using make_artifact
-                if 'type' in action and action['type'] == 'import':
-                    continue
-
-                plugin_action = action['plugin'] + ':' + action['action']
-                arguments = action['inputs']
-                arguments.extend(action['parameters'])
-
-                invocation = HashableInvocation(plugin_action, arguments)
-                if invocation not in self.index:
-                    self.index[invocation] = {}
-
-                self._add_index_output(
-                    self.index[invocation], action['output-name'], _uuid)
+    def _indexed_outputs(self, execution):
+        with self.cache.lock:
+            if not hasattr(self, '_indexed_members'):
+                self.create_index()
+            else:
+                self._refresh_index()
+            return self._executions.get(execution, {})
 
     def _add_index_output(self, outputs, name, value):
         """Adds a given output to the cache's index under the invocation that

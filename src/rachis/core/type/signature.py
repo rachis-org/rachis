@@ -24,7 +24,7 @@ from .collection import List, Set, Collection
 from .primitive import infer_primitive_type
 from .visualization import Visualization
 from . import meta
-from .util import (is_semantic_type, is_collection_type, is_primitive_type,
+from .util import (is_semantic_type, is_primitive_type,
                    parse_primitive, contains_generic_base)
 from ..util import ImmutableBase, checksum, create_collection_name
 from rachis.plugin.context import IContext
@@ -629,18 +629,22 @@ class PipelineSignature:
 
         return qiime_type, qiime_name
 
-    def coerce_given_outputs(self, output_views, output_types, ctx,
-                             fork_provenance):
+    def coerce_given_outputs(self, output_views, output_types,
+                             create_artifact):
         """ Coerce the outputs produced by the method into the desired types if
-            possible. Primarily useful to create collections of outputs
+            possible. Primarily useful to create collections of outputs.
+
+            Collection outputs must contain at least one result.
         """
         outputs = []
 
         for output_view, (name, spec) in zip(output_views,
                                              output_types.items()):
             if spec.qiime_type.name == 'Collection':
-                output = rachis.sdk.ResultCollection()
                 size = len(output_view)
+                if not size:
+                    raise TypeError(f'Output {name!r} is an empty collection.')
+                output = rachis.sdk.ResultCollection()
 
                 if isinstance(output_view, rachis.sdk.ResultCollection) or \
                         isinstance(output_view, dict):
@@ -658,39 +662,18 @@ class PipelineSignature:
 
                     collection_name = create_collection_name(
                         name=name, key=key, idx=idx, size=size)
-                    output[key] = self._create_output_artifact(
-                        fork_provenance(collection_name), ctx, spec, view)
+                    output[key] = create_artifact(
+                        collection_name, spec, view)
             elif type(output_view) is not spec.view_type:
                 raise TypeError(
                     "Expected output view type %r, received %r" %
                     (spec.view_type.__name__, type(output_view).__name__))
             else:
-                output = self._create_output_artifact(
-                    fork_provenance(name), ctx, spec, output_view)
+                output = create_artifact(name, spec, output_view)
 
             outputs.append(output)
 
         return outputs
-
-    def _create_output_artifact(self, provenance, ctx, spec, view):
-        """ Create an output artifact from a view and add it to provenance
-        """
-        qiime_type = spec.qiime_type
-
-        # If we have a collection we need to get a concrete qiime_type to
-        # instantiate each artifact as.
-        #
-        # For instance, we cannot instantiate a Collection[SingleInt] from an
-        # integer. We want to instantiate a SingleInt that will be put into a
-        # ResultCollection outside of this method.
-        if is_collection_type(qiime_type):
-            qiime_type = qiime_type.fields[0]
-
-        artifact = rachis.sdk.Artifact._from_view(
-            qiime_type, view, spec.view_type, provenance)
-        artifact = ctx.add_reference(artifact)
-
-        return artifact
 
     def decode_parameters(self, **kwargs):
         params = {}
@@ -906,6 +889,15 @@ class HashableInvocation():
         return (f'\nPLUGIN_ACTION: {self.plugin_action}\nARGUMENTS:'
                 f' {self.arguments}\n')
 
+    def to_dict(self, action_type, outputs):
+        """Return the invocation record used to serialize the recycle key."""
+        return {
+            'action': self.plugin_action,
+            'arguments': self.arguments,
+            'outputs': list(outputs),
+            'type': action_type,
+        }
+
     def _unify_dicts(self, arguments):
         """Check if action.yaml gave us any lists of single element dicts to
         unify
@@ -930,9 +922,9 @@ class HashableInvocation():
         return unified_dict
 
     def _make_hashable(self, collection):
-        """Take an arbitrarily nested collection and turn it into a hashable
-        arbitrarily nested tuple. Turns Artifacts into their uuid and Metadata
-        into their md5sum
+        """Convert collections to tuples and normalize their members.
+
+        Artifacts become their UUIDs and metadata becomes its MD5 checksum.
         """
         from rachis import Artifact
         from rachis.sdk import ResultCollection
@@ -947,6 +939,10 @@ class HashableInvocation():
         elif isinstance(collection, list):
             for elem in collection:
                 new_collection.append(self._make_hashable(elem))
+        elif isinstance(collection, set):
+            # Primitive sets may contain values of different types.
+            members = map(self._make_hashable, collection)
+            return tuple(sorted(members, key=repr))
         elif isinstance(collection, Artifact):
             return str(collection.uuid)
         elif isinstance(collection, _MetadataBase):

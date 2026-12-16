@@ -16,9 +16,9 @@ from parsl.app.app import join_app, python_app
 from parsl.dataflow.errors import JoinError
 
 from rachis.sdk.action import Pipeline
-from rachis.sdk.futures import after_all, result_as_future
+from rachis.sdk.futures import after_settled, result_as_future
 from rachis.sdk.mapped import MappedMethod, ProxyCell
-from rachis.sdk.proxy import Proxy, ProxyArtifact, output_proxy
+from rachis.sdk.proxy import Proxy
 from rachis.sdk.parallel_config import PARALLEL_CONFIG
 from rachis.sdk.results import Results
 from rachis.sdk.util import Sievable
@@ -83,11 +83,7 @@ def _join_exception(job):
 
 
 def _submit_coordinator(body, coordinate_indexes=None):
-    results = Results(body.output_types, (
-        output_proxy(Future(), None, spec.qiime_type,
-                     coordinate_index=Future())
-        for spec in body.output_types.values()
-    ))
+    results = body.action._deferred_outputs(body)
     outputs = Results._futures(results)
     completion = Future()
     caller_ctx = body.ctx
@@ -96,11 +92,7 @@ def _submit_coordinator(body, coordinate_indexes=None):
 
     def fail_outputs(error):
         for output in results:
-            if not output._future_.done():
-                output._future_.set_exception(error)
-            if (isinstance(output, ProxyArtifact)
-                    and not output._coordinate_index.done()):
-                output._coordinate_index.set_exception(error)
+            output._set_exception(error)
 
     def run(indexes):
         # Child work belongs to the body, which can submit more actions after
@@ -116,20 +108,14 @@ def _submit_coordinator(body, coordinate_indexes=None):
                 fail_outputs(error)
             else:
                 for value, output in zip(returned, results):
-                    if isinstance(output, ProxyArtifact):
-                        index = (value._coordinate_index
-                                 if isinstance(value, ProxyArtifact) else None)
-                        if index is None:
-                            output._coordinate_index.set_result(None)
-                        else:
-                            after_all((index,), lambda values: values[0],
-                                      into=output._coordinate_index)
-                    result_as_future(value, into=output._future_)
+                    output._resolve_from(value)
             finally:
                 body.ctx._scopes.pop()
                 body.ctx._defer_cleanup(cleanup)
 
-        return [*outputs, *children]
+        # Drain child work for cleanup. Returned results carry failures from
+        # their own dependencies, including any work the body explicitly joins.
+        return [*outputs, after_settled(children, lambda _: None)]
 
     def finish(job):
         error = _join_exception(job)

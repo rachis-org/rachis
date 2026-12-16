@@ -375,6 +375,23 @@ class TestCache(unittest.TestCase):
         self.cache.remove('pool')
         ref.validate()
 
+    def test_named_pool_pins_only_loaded_results(self):
+        pool = self.cache.create_pool('pool')
+        pool.save(self.art1)
+        pool.save(self.art2)
+        gc.collect()
+
+        with pool:
+            ref = pool.load(str(self.art1.uuid))
+            self.cache.remove('pool')
+            ref.validate()
+            self.assertEqual(self.cache.get_data(), {str(ref.uuid)})
+
+        del ref
+        gc.collect()
+        self.cache.garbage_collection()
+        self.assertEqual(self.cache.get_data(), set())
+
     def test_pool(self):
         pool = self.cache.create_pool('pool')
 
