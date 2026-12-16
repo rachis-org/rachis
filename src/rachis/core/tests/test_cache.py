@@ -388,6 +388,7 @@ class TestCache(unittest.TestCase):
             self.assertEqual(self.cache.get_data(), {str(ref.uuid)})
 
         del ref
+        gc.collect()
         self.cache.garbage_collection()
         self.assertEqual(self.cache.get_data(), set())
 
