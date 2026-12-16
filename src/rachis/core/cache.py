@@ -1936,12 +1936,7 @@ class Pool:
         return set(os.listdir(self.path))
 
     def _invocation_directory(self, action_type, invocation, outputs):
-        identity = {
-            'action': invocation.plugin_action,
-            'arguments': invocation.arguments,
-            'outputs': list(outputs),
-            'type': action_type,
-        }
+        identity = invocation.to_dict(action_type, outputs)
         try:
             encoded = yaml.safe_dump(identity)
         except yaml.representer.RepresenterError:

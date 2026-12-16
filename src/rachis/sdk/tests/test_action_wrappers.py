@@ -202,6 +202,21 @@ class TestActionWrappers(unittest.TestCase):
                 second = action()
         self.assertEqual(first.out.uuid, second.out.uuid)
 
+    def test_recycling_uses_artifact_uuids_in_sets(self):
+        action = self.plugin.methods['variadic_input_method']
+        data = Artifact.import_data(IntSequence1, [1])
+        left = Artifact.import_data(SingleInt, 2)
+        right = Artifact.import_data(SingleInt, 3)
+        with TemporaryDirectory() as directory:
+            cache = Cache(os.path.join(directory, 'cache'))
+            with cache.create_pool('recycle'):
+                first = action([data], {left, right}, {4}).output
+                with patch.object(action, '_callable',
+                                  side_effect=AssertionError('Cache miss')):
+                    second = action([data], {right, left}, {4}).output
+
+        self.assertEqual(first.uuid, second.uuid)
+
     def test_actions_reject_empty_collection_outputs(self):
         data = Artifact.import_data(SingleInt, 1)
         calls = (

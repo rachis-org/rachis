@@ -889,6 +889,15 @@ class HashableInvocation():
         return (f'\nPLUGIN_ACTION: {self.plugin_action}\nARGUMENTS:'
                 f' {self.arguments}\n')
 
+    def to_dict(self, action_type, outputs):
+        """Return the invocation record used to serialize the recycle key."""
+        return {
+            'action': self.plugin_action,
+            'arguments': self.arguments,
+            'outputs': list(outputs),
+            'type': action_type,
+        }
+
     def _unify_dicts(self, arguments):
         """Check if action.yaml gave us any lists of single element dicts to
         unify
@@ -913,9 +922,9 @@ class HashableInvocation():
         return unified_dict
 
     def _make_hashable(self, collection):
-        """Take an arbitrarily nested collection and turn it into a hashable
-        arbitrarily nested tuple. Turns Artifacts into their uuid and Metadata
-        into their md5sum
+        """Convert collections to tuples and normalize their members.
+
+        Artifacts become their UUIDs and metadata becomes its MD5 checksum.
         """
         from rachis import Artifact
         from rachis.sdk import ResultCollection
@@ -930,6 +939,10 @@ class HashableInvocation():
         elif isinstance(collection, list):
             for elem in collection:
                 new_collection.append(self._make_hashable(elem))
+        elif isinstance(collection, set):
+            # Primitive sets may contain values of different types.
+            members = map(self._make_hashable, collection)
+            return tuple(sorted(members, key=repr))
         elif isinstance(collection, Artifact):
             return str(collection.uuid)
         elif isinstance(collection, _MetadataBase):
