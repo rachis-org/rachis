@@ -18,7 +18,7 @@ import dill
 from rachis.core.cache import Cache
 from rachis.core.type import HashableInvocation
 from rachis.core.util import load_action_yaml
-from rachis.core.testing.type import IntSequence1, Mapping
+from rachis.core.testing.type import IntSequence1, Mapping, SingleInt
 from rachis.core.testing.util import get_dummy_plugin
 from rachis.sdk import Artifact, Results
 from rachis.sdk.action import FramePhase
@@ -201,6 +201,21 @@ class TestActionWrappers(unittest.TestCase):
             ):
                 second = action()
         self.assertEqual(first.out.uuid, second.out.uuid)
+
+    def test_actions_reject_empty_collection_outputs(self):
+        data = Artifact.import_data(SingleInt, 1)
+        calls = (
+            (self.plugin.methods['list_of_ints'], ([data],)),
+            (self.plugin.pipelines['de_facto_list_pipeline'], ()),
+        )
+        for action, args in calls:
+            with (
+                self.subTest(action=action.id),
+                patch.object(action, '_callable', return_value=[]),
+                self.assertRaisesRegex(TypeError,
+                                       "Output 'output'.*empty collection"),
+            ):
+                action(*args)
 
     def test_asynchronous_cache_hit_returns_a_completed_future(self):
         action = self.plugin.methods['no_input_method']

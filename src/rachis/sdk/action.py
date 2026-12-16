@@ -250,7 +250,7 @@ def method_output_wrapper(frame):
         return publisher.write(name, write)
 
     outputs = frame.action.signature.coerce_given_outputs(
-        views, frame.output_types, create_artifact, publisher.record_empty)
+        views, frame.output_types, create_artifact)
     frame.results = Results(frame.output_types, outputs)
 
 
@@ -302,10 +302,10 @@ def _intersect_pipeline_output_type(expected, output_type, output_name):
 def _alias_pipeline_output(name, qiime_type, output, provenance, ctx,
                            publisher):
     if qiime_type.name == 'Collection':
-        aliased = ResultCollection()
         size = len(output)
         if not size:
-            publisher.record_empty(name)
+            raise TypeError(f'Output {name!r} is an empty collection.')
+        aliased = ResultCollection()
         for idx, (key, value) in enumerate(output.items()):
             member = create_collection_name(name=name, key=key,
                                             idx=idx, size=size)

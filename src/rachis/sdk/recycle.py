@@ -55,13 +55,8 @@ def _load_results(pool, outputs, cached):
             loaded[name] = _load_member(pool, output)
             continue
 
-        if not output:
-            loaded[name] = ResultCollection()
-            continue
         order = sorted(output, key=lambda elem: elem.idx)
-        if len(order) != order[0].total or any(
-            elem.total != order[0].total for elem in order
-        ):
+        if not order or any(elem.total != len(order) for elem in order):
             warnings.warn("Incomplete collection found when recycling, "
                           "collection will be remade")
             return None
@@ -134,8 +129,6 @@ class RecycledInvocation:
                 if any(name not in reserved for name in self.outputs):
                     outputs.update(self.pool._indexed_outputs(execution))
                 outputs.update(reserved)
-                for name in state.get('empty_outputs', ()):
-                    outputs[name] = {}
                 return _load_results(self.pool, self.outputs, outputs)
             except (KeyError, FileNotFoundError):
                 pass
@@ -202,16 +195,6 @@ class OutputPublisher:
                     return cached
         with self.cache.lock.require_claim(self.claim):
             return create(uuid=uuid)
-
-    def record_empty(self, name):
-        if self.claim is not None:
-            with self.cache.lock.for_publication(self.claim):
-                manifest = self.claim[0].with_name('invocation.yaml')
-                state = yaml.safe_load(manifest.read_text())
-                names = set(state.get('empty_outputs', ()))
-                if name not in names:
-                    state['empty_outputs'] = sorted(names | {name})
-                    self.cache.named_pool._write_invocation(manifest, state)
 
 
 class InvocationLease:

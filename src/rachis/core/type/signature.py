@@ -630,19 +630,21 @@ class PipelineSignature:
         return qiime_type, qiime_name
 
     def coerce_given_outputs(self, output_views, output_types,
-                             create_artifact, record_empty):
+                             create_artifact):
         """ Coerce the outputs produced by the method into the desired types if
-            possible. Primarily useful to create collections of outputs
+            possible. Primarily useful to create collections of outputs.
+
+            Collection outputs must contain at least one result.
         """
         outputs = []
 
         for output_view, (name, spec) in zip(output_views,
                                              output_types.items()):
             if spec.qiime_type.name == 'Collection':
-                output = rachis.sdk.ResultCollection()
                 size = len(output_view)
                 if not size:
-                    record_empty(name)
+                    raise TypeError(f'Output {name!r} is an empty collection.')
+                output = rachis.sdk.ResultCollection()
 
                 if isinstance(output_view, rachis.sdk.ResultCollection) or \
                         isinstance(output_view, dict):
