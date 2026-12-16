@@ -20,7 +20,7 @@ from rachis.core.testing.type import IntSequence1, Mapping
 from rachis.core.testing.util import get_dummy_plugin
 from rachis.sdk import Artifact, Results
 from rachis.sdk.action import FramePhase
-from rachis.sdk.context import Context
+from rachis.sdk.context import AsynchronousContext, Context
 from rachis.sdk.proxy import ProxyArtifact
 
 
@@ -120,6 +120,30 @@ class TestActionWrappers(unittest.TestCase):
 
         self.assertEqual(first.out.uuid, second.out.uuid)
         self.assertEqual(observed, [second, second])
+
+    def test_asynchronous_child_cache_hit_returns_a_completed_future(self):
+        action = self.plugin.methods['no_input_method']
+        with TemporaryDirectory() as directory:
+            cache = Cache(os.path.join(directory, 'cache'))
+            with cache.create_pool('recycle'):
+                cached = Context().get_action('dummy_plugin', action.id)()
+                call = AsynchronousContext().get_action('dummy_plugin',
+                                                        action.id)
+                with patch.object(AsynchronousContext, '_dispatch_action_',
+                                  side_effect=AssertionError(
+                                      'Cache hit dispatched the action')):
+                    future = call()
+
+        self.assertIsInstance(future, Future)
+        self.assertTrue(future.done())
+        self.assertEqual(future.result().out.uuid, cached.out.uuid)
+
+    def test_asynchronous_preserves_dispatch_future(self):
+        action = self.plugin.methods['no_input_method']
+        future = Future()
+        with patch.object(AsynchronousContext, '_dispatch_action_',
+                          return_value=future):
+            self.assertIs(action.asynchronous(), future)
 
     def test_invalid_input_raises_with_a_named_pool(self):
         with TemporaryDirectory() as directory:
