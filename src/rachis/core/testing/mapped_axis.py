@@ -74,6 +74,28 @@ class StudentScoresAxis(AssignmentScoreAxis):
                               for assignment, value in scores.items())
 
 
+class ScoresByAssignmentAxis(AssignmentScoreAxis):
+    def __iter__(self) -> Iterator[Coord]:
+        return iter(dict.fromkeys(
+            Coord(assignment=coord.assignment)
+            for coord in super().__iter__()))
+
+    def __getitem__(self, coord: Coord) -> dict:
+        return {
+            cell.student: self.data[f'{cell.student}/{cell.assignment}']
+            for cell in super().__iter__()
+            if cell.assignment == coord.assignment
+        }
+
+    @classmethod
+    def write(
+        cls, chunks: Iterable[tuple[Coord, dict]],
+    ) -> MappingDirectoryFormat:
+        return _write_mapping((f'{student}/{coord.assignment}', value)
+                              for coord, scores in chunks
+                              for student, value in scores.items())
+
+
 def filter_samples(
     data: Annotated[str, ForEach['sample']],
 ) -> tuple[
@@ -88,6 +110,13 @@ def increment_samples(
     amount: int,
 ) -> Annotated[str, ForEach['sample']]:
     return str(int(data) + amount)
+
+
+def add_samples(
+    left: Annotated[str, ForEach['sample']],
+    right: Annotated[str, ForEach['sample']],
+) -> Annotated[str, ForEach['sample']]:
+    return str(int(left) + int(right))
 
 
 def mapped_sample_pipeline(ctx, data):
@@ -105,9 +134,21 @@ def filter_scores(
     return data if int(data) >= 0 else None
 
 
+def copy_student_scores(
+    data: Annotated[dict, ForEach['student']],
+) -> Annotated[dict, ForEach['student']]:
+    return data.copy()
+
+
 def sum_scores(
     data: Annotated[dict, ForEach['student']],
 ) -> Annotated[str, ForEach['sample':'student']]:
+    return str(sum(map(int, data.values())))
+
+
+def sum_assignment_scores(
+    data: Annotated[dict, ForEach['assignment']],
+) -> Annotated[str, ForEach['sample':'assignment']]:
     return str(sum(map(int, data.values())))
 
 
