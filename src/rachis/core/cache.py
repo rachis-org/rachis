@@ -1977,31 +1977,30 @@ class Pool:
             staged.replace(manifest)
 
     def create_index(self):
-        """Rebuild the index of outputs published to this named pool.
+        """Indexes artifacts from recorded executions in this named pool,
+        mapping execution UUIDs to their outputs in a dictionary with the
+        following structure.
 
-        The index maps each execution UUID to the outputs listed in the
-        provenance of the pool's artifacts. A single output maps to its
-        artifact UUID. A collection maps each member's key, position, and
-        collection size to its artifact UUID.
-
-        .. code-block:: python
-
-            {
-                execution_uuid: {
-                    'output': artifact_uuid,
-                    'collection': {
-                        IndexedCollectionElement(key, position, size):
-                            member_uuid,
-                    },
+        {
+            execution_uuid: {
+                output1_name: output1_uuid,
+                output2_name: {
+                    IndexedCollectionElement(item_name, idx, total):
+                        member_uuid,
+                    ...
                 },
-            }
+                ...
+            },
+            ...
+        }
 
-        Outputs with a recorded execution attempt are grouped by execution
-        UUID, which stays the same across retries of an invocation. During
-        pipeline resumption, collection lookup builds this index on demand
-        and refreshes it as new outputs are published. Outputs with reserved
-        UUIDs are found directly through the invocation record. The cache
-        retains a process-pool reference when a result is loaded.
+        Where the output uuids are the uuids of the artifacts in the actual
+        data directory. This information is parsed out of these artifacts'
+        provenance.
+
+        This index is used for pipeline resumption. When the invocation
+        record identifies a matching execution, we can take its published
+        collection members from the cache instead of recreating them.
         """
         with self.cache.lock:
             self._executions = {}
