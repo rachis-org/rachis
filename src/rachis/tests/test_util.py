@@ -8,6 +8,7 @@
 
 import os
 import errno
+import stat
 import tempfile
 import unittest
 import unittest.mock as mock
@@ -15,6 +16,7 @@ import unittest.mock as mock
 import rachis.util as util
 
 EXDEV = OSError(errno.EXDEV, "Invalid cross-device link")
+EMLINK = OSError(errno.EMLINK, "Too many links")
 ENOTSUP = OSError(errno.ENOTSUP, "Operation not supported")
 EPERM = PermissionError(errno.EPERM, "unsafe operation e.g. using link wrong")
 EACCES = PermissionError(errno.EACCES, "insufficient r/w permissions")
@@ -88,6 +90,26 @@ class TestDuplicate(unittest.TestCase):
         with open(self.dst1) as fh:
             self.assertEqual(fh.read(), SECRET)
 
+    @mock.patch('rachis.util.os.link', side_effect=EMLINK)
+    def test_hard_link_limit(self, mocked_link):
+        util.duplicate(self.src, self.dst1)
+
+        mocked_link.assert_called_once_with(self.src, self.dst1)
+        with open(self.dst1) as fh:
+            self.assertEqual(fh.read(), SECRET)
+
+    def test_copy_fallback_preserves_metadata(self):
+        os.chmod(self.src, 0o600)
+        os.utime(self.src, (1000000000, 1000000000))
+        with mock.patch('rachis.util.os.link', side_effect=EXDEV):
+            util.duplicate(self.src, self.dst1)
+
+        source = os.stat(self.src)
+        destination = os.stat(self.dst1)
+        self.assertEqual(stat.S_IMODE(destination.st_mode),
+                         stat.S_IMODE(source.st_mode))
+        self.assertEqual(destination.st_mtime, source.st_mtime)
+
     @mock.patch('rachis.util.os.link', side_effect=EXDEV)
     def test_cross_device_src_not_exists(self, mocked_link):
         with self.assertRaisesRegex(FileNotFoundError, self.missing):
@@ -111,6 +133,9 @@ class TestDuplicate(unittest.TestCase):
     def test_cross_device_dst_exists(self, mocked_link):
         with self.assertRaisesRegex(FileExistsError, self.dst2):
             util.duplicate(self.src, self.dst2)
+        mocked_link.assert_not_called()
+        with open(self.dst2) as fh:
+            self.assertEqual(fh.read(), 'This is not the secret')
 
     @mock.patch('rachis.util.os.link', side_effect=EXDEV)
     def test_cross_device_dst_dir(self, mocked_link):
@@ -118,7 +143,7 @@ class TestDuplicate(unittest.TestCase):
             util.duplicate(self.src, self.dir)
 
     @mock.patch('rachis.util.os.link', side_effect=EXDEV)
-    @mock.patch('rachis.util.shutil.copyfile', side_effect=EACCES)
+    @mock.patch('rachis.util.shutil.copy2', side_effect=EACCES)
     def test_cross_device_perm_error(self, mocked_link, mocked_copyfile):
         with self.assertRaisesRegex(
                 PermissionError, "insufficient r/w permissions"):
