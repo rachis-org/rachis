@@ -361,6 +361,22 @@ class TestMetadataConstructionAndProperties(unittest.TestCase):
              'col4': np.array([np.nan, np.nan, np.nan, np.nan], dtype=object)},
             index=index))
 
+    def test_iter_rows_preserves_columns_with_missing_values(self):
+        df = pd.DataFrame(
+            {'score': ['missing', 1.0], 'label': ['not collected', 'north']},
+            index=pd.Index(['s1', 's2'], name='sample-id'),
+        )
+        md = Metadata(df, default_missing_scheme='INSDC:missing')
+
+        rows = dict(md._iter_rows())
+
+        self.assertEqual(tuple(rows), md.ids)
+        for id_, row in rows.items():
+            self.assertEqual(row.ids, (id_,))
+            self.assertEqual(row.columns, md.columns)
+            pd.testing.assert_frame_equal(row.to_dataframe(encode_missing=True),
+                                          df.loc[[id_]], check_dtype=False)
+
     def test_missing_data_insdc_column_missing(self):
         index = pd.Index(['None', 'nan', 'NA', 'foo'], name='id')
         df = pd.DataFrame(collections.OrderedDict([

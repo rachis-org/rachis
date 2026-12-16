@@ -19,6 +19,7 @@ from unittest.mock import patch
 from parsl import Config
 from parsl.executors import ThreadPoolExecutor
 from parsl.serialize import pack_apply_message, unpack_apply_message
+import pandas as pd
 import pytest
 import dill
 
@@ -28,7 +29,7 @@ from rachis.core.testing.format import OldMappingDirFmt
 from rachis.core.testing.type import AssignmentScores, Mapping
 from rachis.core.testing.util import get_dummy_plugin
 from rachis.core.util import load_action_yaml
-from rachis.plugin import CaptureHolder, Int
+from rachis.plugin import CaptureHolder, Int, Str
 from rachis.plugin import Metadata as MetadataType
 from rachis.plugin.plugin import TransformerRecord
 from rachis.sdk import MappedMethod, PluginManager, Results
@@ -140,6 +141,60 @@ def test_cell_coordinates_do_not_overwrite_coordinates_metadata(tmp_path):
     header, row = (action_dir / records).read_text().splitlines()
     assert header == 'sample\tattempt\toutcome\tstart\tend'
     assert row.split('\t')[:3] == ['s1', '1', 'completed']
+
+
+@pytest.mark.parametrize('parallel', [False, True])
+def test_filtered_metadata_joins_composite_coordinates(tmp_path, parallel):
+    def label_scores(
+        scores: Annotated[str, ForEach['student', 'assignment']],
+        metadata: Annotated[Metadata, ForEach['id':'assignment']],
+    ) -> Annotated[str, ForEach['student', 'assignment']]:
+        assignment, = metadata.ids
+        label = metadata.get_column('label').to_series().loc[assignment]
+        return f'{scores}:{label}'
+
+    def select_scores(ctx, scores, metadata, where):
+        select = ctx.get_action('dummy_plugin', 'label_scores')
+        selected = metadata.filter_ids(metadata.get_ids(where=where))
+        (result,) = select(scores, selected)
+        return result
+
+    metadata = Metadata(pd.DataFrame(
+        {'label': ['keep', 'drop', 'keep']},
+        index=pd.Index(['a1', 'a2', 'unused'], name='id'),
+    ))
+    scores = Artifact.import_data(
+        AssignmentScores, {'s1/a1': '4', 's1/a2': '5', 's2/a1': '6'},
+    )
+    plugin = get_dummy_plugin()
+    with patch.dict(plugin.methods), patch.dict(plugin.pipelines):
+        plugin.methods.register_function(
+            label_scores, inputs={'scores': AssignmentScores},
+            parameters={'metadata': MetadataType},
+            outputs={'output': AssignmentScores}, name='Label scores',
+            description='',
+        )
+        plugin.pipelines.register_function(
+            select_scores, inputs={'scores': AssignmentScores},
+            parameters={'metadata': MetadataType, 'where': Str},
+            outputs={'output': AssignmentScores}, name='Select scores',
+            description='',
+        )
+        pipeline = plugin.pipelines['select_scores']
+        where = "label = 'keep'"
+        if parallel:
+            executor = SerializingExecutor(label='default', max_threads=2)
+            config = Config(
+                executors=[executor],
+                run_dir=str(tmp_path),
+            )
+            with ParallelConfig(config):
+                output = pipeline.parallel(scores, metadata, where).output
+                observed = output.view(dict)
+        else:
+            observed = pipeline(scores, metadata, where).output.view(dict)
+
+    assert observed == {'s1/a1': '4:keep', 's2/a1': '6:keep'}
 
 
 def test_mapped_provenance_appends_axis_and_cell_transformations():

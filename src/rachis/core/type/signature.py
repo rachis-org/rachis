@@ -173,10 +173,16 @@ class PipelineSignature:
             if ('optional' in pattern.coverage and
                     type(None) not in typing.get_args(view)):
                 raise TypeError(f'Optional input {name!r} needs None')
-            if name in self.parameters and (
-                view is not int or len(pattern.axes) != 1
-            ):
-                raise TypeError('A mapped parameter requires one integer axis')
+            if name in self.parameters:
+                metadata = (
+                    self.parameters[name].qiime_type == qtype.Metadata
+                    and view in (rachis.Metadata, rachis.Metadata | None)
+                )
+                if (len(pattern.axes) != 1
+                        or (view is not int and not metadata)):
+                    raise TypeError(
+                        'A mapped parameter requires one axis over integers '
+                        'or Metadata IDs')
         for pattern in self.output_patterns.values():
             if any(rule != 'matched' for rule in pattern.coverage):
                 raise TypeError('Output axis coverage must be matched')
