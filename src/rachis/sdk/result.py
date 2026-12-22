@@ -1010,27 +1010,27 @@ class ChecksumCache:
         return artifact_checksum_type == current_checksum_type
 
     def cache_artifact(self, artifact: Artifact) -> None:
-        '''
-        Adds a single artifact's checksum file's contents to the checksum
-        cache.
+        """
+        Cache provenance checksums from an input artifact.
 
-        If the checksum type associated with `artifact` is different than the
-        checksum type associated with the current archive version, then the
-        artifact is not cached. This allows the filepaths associated with
-        `artifact` to be re-checksummed with the new algorithm at output write
-        time, as will be needed for future validation.
+        Skips artifacts that lack checksums or use a different checksum
+        algorithm than that of the current archive format.
+
+        TSV files are not cached because redacted and unredacted metadata
+        can share the same key (UUID + relative path) yet have different
+        checksums.
 
         Parameters
         ----------
         artifact : Artifact
             The artifact to cache.
-        '''
+        """
         if not self.has_matching_checksum_type(artifact):
             return
 
         for fp, checksum in artifact.get_checksums().items():
             path = pathlib.Path(fp)
-            # Redacted and unredacted metadata can have the same cache key.
+
             if path.suffix == '.tsv':
                 continue
 

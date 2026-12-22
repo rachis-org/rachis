@@ -85,13 +85,14 @@ def _get_fileno(file_or_fd):
 
 
 def duplicate(src, dst):
-    """Alternative to :py:func:`shutil.copyfile`
-    this will use :py:func:`os.link` when possible.
+    """
+    Duplicate a file using a hard link whenever possible.
 
-    See :py:func:`shutil.copyfile` for documention.
-    Only ``src`` and ``dst`` are supported.
-    Unlike copyfile, this will not overwrite the destination if it exists.
-
+    Uses :py:func:`os.link` unless the filesystem does not support hard
+    links, the operation is prohibited (`EPERM`), the paths are on different
+    filesystems, or a hard link limit has been reached. In these cases,
+    :py:func:`shutil.copy2` copies the file and attempts to preserve its
+    metadata.
     """
     if os.path.isdir(src):
         # os.link will give a permission error
@@ -101,7 +102,7 @@ def duplicate(src, dst):
         raise OSError(errno.EISDIR, "Is a directory", dst)
 
     if os.path.lexists(dst):
-        # shutil.copyfile will overwrite the existing file
+        # shutil.copy2 will overwrite the existing file
         raise OSError(errno.EEXIST, "File exists", src, "File exists", dst)
 
     try:

@@ -52,7 +52,15 @@ ChecksumDiff = collections.namedtuple(
 
 
 @contextmanager
-def _atomic_write(path, staging_dir):
+def _atomic_write(path: pathlib.Path, staging_dir: str):
+    """
+    Yield a temporary file to be written to. Once written to, create
+    a new inode for `path` and copy permissions from the inode
+    previously pointed to, if one existed.
+
+    Atomic because `os.replace` is atomic--either `path` points to
+    original inode (or doesn't exist), or points to the new inode.
+    """
     temp = tempfile.NamedTemporaryFile(
         mode='w', dir=staging_dir, prefix='.tmp-', delete=False)
     try:
@@ -932,10 +940,23 @@ class Archiver:
         return [metadata_paths, relative_metadata_paths]
 
     def redact_metadata(self):
-        '''
-        Empties metadata files. It is also neccessary to remove the
-        corresponding lines in the `checksums` file.
-        '''
+        """
+        Empty metadata files throughout this Result's provenance.
+
+        Replace each file referenced by a `!metadata` tag, including those
+        in ancestral provenance, with an empty file. Each replacement is
+        atomic so other Results that share the file through hard links
+        retain their metadata.
+
+        Update the affected checksum entries if the archive has checksums.
+        Record the redaction in a note if the archive supports annotations.
+
+        Raises
+        ------
+        ValueError
+            If the provenance contains no metadata files or all metadata
+            files are already empty.
+        """
         metadata_paths, relative_metadata_paths = self.metadata_paths()
 
         if len(metadata_paths) == 0:
