@@ -18,6 +18,8 @@ import io
 import yaml
 import shutil
 import subprocess
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import rachis
@@ -47,6 +49,28 @@ ArchiveRecord = collections.namedtuple(
 
 ChecksumDiff = collections.namedtuple(
     'ChecksumDiff', ['added', 'removed', 'changed'])
+
+
+@contextmanager
+def _atomic_write(path: pathlib.Path, staging_dir: str):
+    """
+    Yield a temporary file to be written to. Once written to, create
+    a new inode for `path` and copy permissions from the inode
+    previously pointed to, if one existed.
+
+    Atomic because `os.replace` is atomic--either `path` points to
+    original inode (or doesn't exist), or points to the new inode.
+    """
+    temp = tempfile.NamedTemporaryFile(
+        mode='w', dir=staging_dir, prefix='.tmp-', delete=False)
+    try:
+        with temp:
+            yield temp
+        if path.exists():
+            shutil.copymode(path, temp.name)
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 
 class _Archive:
@@ -476,6 +500,7 @@ class Archiver:
         self.path = path
         self.process_alias = process_alias
         self._fmt = fmt
+        self._cache = cache
         self._destructor = weakref.finalize(self, cache._deallocate,
                                             str(self.process_alias))
         self._memoize_annotations = []
@@ -845,9 +870,11 @@ class Archiver:
                     yield (match.group(1), match.group(2))
 
     def write_checksums(self, checksums):
-        with open(self.root_dir / self._fmt.CHECKSUM_FILE, 'w') as fh:
-            for k, v in checksums.items():
-                fh.write(f'{v}  {k}\n')
+        checksum_path = self.root_dir / self._fmt.CHECKSUM_FILE
+        with _atomic_write(checksum_path, self._cache.get_tmp_path()) as fh:
+            for item in checksums.items():
+                fh.write(util.to_checksum_format(*item))
+                fh.write('\n')
 
     def has_checksums(self):
         return hasattr(self._fmt, 'CHECKSUM_FILE')
@@ -913,10 +940,23 @@ class Archiver:
         return [metadata_paths, relative_metadata_paths]
 
     def redact_metadata(self):
-        '''
-        Empties metadata files. It is also neccessary to remove the
-        corresponding lines in the `checksums` file.
-        '''
+        """
+        Empty metadata files throughout this Result's provenance.
+
+        Replace each file referenced by a `!metadata` tag, including those
+        in ancestral provenance, with an empty file. Each replacement is
+        atomic so other Results that share the file through hard links
+        retain their metadata.
+
+        Update the affected checksum entries if the archive has checksums.
+        Record the redaction in a note if the archive supports annotations.
+
+        Raises
+        ------
+        ValueError
+            If the provenance contains no metadata files or all metadata
+            files are already empty.
+        """
         metadata_paths, relative_metadata_paths = self.metadata_paths()
 
         if len(metadata_paths) == 0:
@@ -930,20 +970,22 @@ class Archiver:
                 'metadata files.'
             )
 
+        checksums = self.get_checksums() if self.has_checksums() else None
+        staging_dir = self._cache.get_tmp_path()
+
         # Empty metadata files
         for metadata_path in metadata_paths:
-            open(metadata_path, 'w').close()
-
-        # Re-write checksums for empty metadata files
-        checksums = self.get_checksums()
-
-        for k, v in checksums.items():
-            if any(path in k for path in relative_metadata_paths):
-                checksums[k] = checksum(
-                    self.root_dir / k, self._fmt.CHECKSUM_FILE.split('.')[1]
+            with _atomic_write(metadata_path, staging_dir):
+                pass
+            if checksums is not None:
+                relative_path = str(metadata_path.relative_to(self.root_dir))
+                checksums[relative_path] = checksum(
+                    metadata_path, self._fmt.CHECKSUM_TYPE
                 )
 
-        self.write_checksums(checksums)
+        # Re-write checksums for empty metadata files
+        if checksums is not None:
+            self.write_checksums(checksums)
 
         joined = '\n'.join(str(p) for p in metadata_paths)
         annotation = Note(
